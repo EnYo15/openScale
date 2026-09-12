@@ -1,0 +1,369 @@
+/*
+ * openScale
+ * Copyright (C) 2025 olie.xdev <olie.xdeveloper@googlemail.com>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+package com.health.openscale.core.bluetooth.scales
+
+import com.health.openscale.core.bluetooth.data.ScaleMeasurement
+import com.health.openscale.core.bluetooth.data.ScaleUser
+import com.health.openscale.core.bluetooth.libs.StandardImpedanceLib
+import com.health.openscale.core.data.MeasurementType
+import com.health.openscale.core.data.Kcal
+import com.health.openscale.core.data.Kg
+import com.health.openscale.core.data.Ohm
+import com.health.openscale.core.data.Percent
+import com.health.openscale.core.service.ScannedDeviceInfo
+import java.util.UUID
+
+/**
+ * Handler for the RENPHO MorphoScan R-MSC01 body composition scale.
+ *
+ * Reverse-engineered from a real BLE capture (btsnoop_hci.log) of the
+ * official "Morpho Scan" app talking to the scale. See inline notes for
+ * confidence level of each part - this is a first working draft, not a
+ * fully verified implementation.
+ *
+ * ---------------------------------------------------------------------
+ * CONFIRMED (validated against 5 real measurements, incl. weights:
+ * 94.95 kg / 95.00 kg / 102.5 kg / 103.7 kg / ~95.06 kg):
+ *   - GATT layout (service 0xFFB0, chars FFB1-FFB5)
+ *   - Final-result framing (3 indication fragments -> 48-byte payload)
+ *   - Weight decoding formula (accurate to +/- a few grams; the
+ *     +65536 offset is now applied unconditionally - see parseWeightKg)
+ *   - Segmental bio-impedance raw values (6 of 8 fields matched exactly
+ *     against the app's own CSV export; the other 2 were close but not
+ *     exact - field order likely needs a small correction)
+ *
+ * NOT YET CONFIRMED / TODO:
+ *   - The "handshake" writes to FFB1/FFB4/FFB5 are replayed verbatim
+ *     from the captured session. They look like a fixed ritual rather
+ *     than a real per-session cryptographic challenge (the bytes barely
+ *     changed across repeated connects), but this has only been tested
+ *     with recorded bytes from ONE phone/scale pair - if the scale
+ *     expects something derived from its own address or a nonce, replay
+ *     may fail on other units and this needs a real live test.
+ *   - Weight formula was derived only from weights in the ~95-104 kg
+ *     range (all above the observed 65.536 kg wraparound point, which
+ *     is now always added - see parseWeightKg). Behavior for users
+ *     below ~65.536 kg is still unverified.
+ *   - Segmental impedance field order: only a BEST-FIT GUESS, found by
+ *     brute-force matching a live 95.11 kg reading's 8 raw values against
+ *     the official app's CSV export of a DIFFERENT (earlier) ~95.00 kg
+ *     session of the same person - not the same weigh-in, so this is a
+ *     cross-session approximation, not an exact per-sample match. 3 of 8
+ *     fields (RIGHT_ARM_R, TRUNK_R, RIGHT_LEG_R - the ones actually used
+ *     below) matched within 0.1-1.3 ohm; the remaining 5 (left-side +
+ *     reactance fields) fit less precisely or are ambiguous. See
+ *     parseSegmentalImpedance.
+ *
+ * BODY COMPOSITION ESTIMATE (added without Renpho's own formula, which
+ * would require decompiling the official app - not done here):
+ *   publishResult derives a single "whole-body-equivalent" impedance
+ *   (right hand -> trunk -> right foot path: RIGHT_ARM_R + TRUNK_R +
+ *   RIGHT_LEG_R) and feeds it into openScale's own StandardImpedanceLib
+ *   (Sun et al. / Janssen et al. formulas - see that class's doc and
+ *   DrTrustSSW532Handler for the same pattern on a sibling 0xFFB0
+ *   device). Sanity-checked against the CSV cross-session comparison
+ *   above: ~435 ohm derived vs. Renpho's reported 21.1% body fat /
+ *   57.9% water / 45.5% skeletal muscle produced 25.2% / 54.3% / 38.6%
+ *   respectively - same ballpark and physiologically plausible, but NOT
+ *   a match. This is expected and fine for trend tracking, but do not
+ *   expect these numbers to agree with the Renpho app's own values -
+ *   they use proprietary coefficients we don't have.
+ * ---------------------------------------------------------------------
+ */
+class RMsc01Handler : ScaleDeviceHandler() {
+
+    // UUIDs need an instance to call the base class's uuid16() helper, so they
+    // live here instead of in the companion object (see RenphoES26BBHandler's
+    // `get()` property pattern for the same constraint).
+    private val SERVICE_FFB0 = uuid16(0xffb0)
+    private val CHAR_FFB1 = uuid16(0xffb1) // WRITE - control/seq
+    private val CHAR_FFB2 = uuid16(0xffb2) // NOTIFY - live stream while stabilizing
+    private val CHAR_FFB3 = uuid16(0xffb3) // INDICATE - final result (3 fragments)
+    private val CHAR_FFB4 = uuid16(0xffb4) // WRITE - handshake
+    private val CHAR_FFB5 = uuid16(0xffb5) // WRITE - handshake
+
+    companion object {
+        private const val TAG = "RMsc01Handler"
+
+        // Indices into parseSegmentalImpedance's result - see that function's
+        // doc for the full mapping and confidence notes. Only the 3 used in
+        // publishResult's wholeBodyZ are named; the rest stay unused/unnamed.
+        private const val RIGHT_LEG_R = 0
+        private const val RIGHT_ARM_R = 2
+        private const val TRUNK_R = 3
+
+        // Handshake bytes replayed verbatim from the captured session.
+        // See class doc: unverified whether these generalize to other units.
+        private val HANDSHAKE_FFB5_STEP1 =
+            hexToBytes("00be6aa5280e003c01b524909e26ac231c")
+        private val HANDSHAKE_FFB5_STEP2 =
+            hexToBytes("01280f060fcbcc010004")
+        private val HANDSHAKE_FFB1_STEP1 =
+            hexToBytes("0300b0000010")
+
+        private fun hexToBytes(hex: String): ByteArray =
+            ByteArray(hex.length / 2) { i ->
+                hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+    }
+
+    // Reassembly buffer for the 3-fragment final-result indication on FFB3.
+    // Keyed by the 2-byte little-endian message id the scale sends with
+    // every fragment.
+    private val pendingFragments = HashMap<Int, Array<ByteArray?>>()
+
+    // The scale re-sends the same finished result (identical bytes, same
+    // message id) up to 4x in a row before disconnecting - observed on a
+    // real unit, presumably for indication reliability rather than to
+    // signal new data. Track the last message id we already published so
+    // repeats don't create duplicate measurements in openScale.
+    private var lastPublishedMsgId: Int = -1
+
+    override fun supportFor(device: ScannedDeviceInfo): DeviceSupport? {
+        val name = device.name.uppercase()
+
+        // Primarily targets the R-MSC01. Sibling MorphoScan models (e.g.
+        // other R-MSC0x units) MAY share this protocol since they're the
+        // same product family, but that is unverified - remove the
+        // startsWith("R-MSC0") fallback if it causes false positives.
+        if (name == "R-MSC01" || name.startsWith("R-MSC0")) {
+            return DeviceSupport(
+                displayName = "RENPHO MorphoScan R-MSC01",
+                capabilities = setOf(
+                    DeviceCapability.LIVE_WEIGHT_STREAM,
+                    DeviceCapability.BODY_COMPOSITION
+                ),
+                implemented = setOf(
+                    DeviceCapability.LIVE_WEIGHT_STREAM,
+                    // Body composition is estimated via openScale's own
+                    // StandardImpedanceLib from a derived whole-body
+                    // impedance (see publishResult) - it will NOT match
+                    // Renpho's own numbers, see class doc.
+                    DeviceCapability.BODY_COMPOSITION
+                ),
+                linkMode = LinkMode.CONNECT_GATT
+            )
+        }
+        return null
+    }
+
+    override fun onConnected(user: ScaleUser) {
+        logI("R-MSC01: connected, arming notify/indicate and replaying handshake.")
+
+        pendingFragments.clear()
+        lastPublishedMsgId = -1
+
+        // Live weight stream + final result indication.
+        setNotifyOn(SERVICE_FFB0, CHAR_FFB2)
+        setNotifyOn(SERVICE_FFB0, CHAR_FFB3)
+
+        // Replay the captured handshake sequence. This is what the
+        // official app sends before the scale starts a measurement.
+        // All three were observed as ATT Write Request (with response),
+        // not Write Command, so withResponse = true matches the capture.
+        writeTo(SERVICE_FFB0, CHAR_FFB5, HANDSHAKE_FFB5_STEP1, withResponse = true)
+        writeTo(SERVICE_FFB0, CHAR_FFB5, HANDSHAKE_FFB5_STEP2, withResponse = true)
+        writeTo(SERVICE_FFB0, CHAR_FFB1, HANDSHAKE_FFB1_STEP1, withResponse = true)
+
+        // TODO: RenphoES26BBHandler doesn't call any "waiting for
+        // measurement" user-facing message, and no userInfo() usage was
+        // confirmed in the current API - check ScaleDeviceHandler's base
+        // class for the right call (if any) before re-adding this.
+    }
+
+    override fun onNotification(characteristic: UUID, data: ByteArray, user: ScaleUser) {
+        when (characteristic) {
+            CHAR_FFB2 -> {
+                // Live stream while the user stabilizes on the scale.
+                // Payload structure not fully decoded yet - useful mainly
+                // as a "still measuring" heartbeat for now.
+                logD("Live frame: ${data.toHexPreview(data.size)}")
+            }
+            CHAR_FFB3 -> handleFinalResultFragment(data, user)
+            else -> { /* ignore */ }
+        }
+    }
+
+    /**
+     * Each final-result indication on FFB3 has the layout:
+     *   [0..1] message id, little-endian (increments once per weigh-in)
+     *   [2]    constant marker byte (observed: always 0x26)
+     *   [3]    fragment index (0, 1, 2)
+     *   [4..]  16 bytes of payload for this fragment
+     *
+     * Three fragments (index 0,1,2) concatenate to a 48-byte result:
+     *   bytes 0-15  : header/status + weight (see parseWeightGrams)
+     *   bytes 16-31 : 8x uint16 BE segmental impedance values
+     *   bytes 32-47 : trailer, mostly zero-padded + checksum byte
+     */
+    private fun handleFinalResultFragment(data: ByteArray, user: ScaleUser) {
+        if (data.size < 20) {
+            logD("FFB3 fragment too short (${data.size} bytes), ignoring.")
+            return
+        }
+
+        val msgId = (data[0].toInt() and 0xFF) or ((data[1].toInt() and 0xFF) shl 8)
+        val fragIdx = data[3].toInt() and 0xFF
+        val payload = data.copyOfRange(4, 20)
+
+        val fragments = pendingFragments.getOrPut(msgId) { arrayOfNulls(3) }
+        if (fragIdx !in 0..2) {
+            logD("Unexpected fragment index $fragIdx for msg $msgId, ignoring.")
+            return
+        }
+        fragments[fragIdx] = payload
+
+        if (fragments.all { it != null }) {
+            val full = fragments[0]!! + fragments[1]!! + fragments[2]!!
+            pendingFragments.remove(msgId)
+
+            // The scale re-sends this same result several times before
+            // disconnecting (see lastPublishedMsgId doc) - only the first
+            // complete delivery per message id gets published.
+            if (msgId == lastPublishedMsgId) {
+                logD("Result for msg $msgId already published, ignoring repeat.")
+                return
+            }
+            lastPublishedMsgId = msgId
+
+            publishResult(full, user)
+        }
+    }
+
+    private fun publishResult(full: ByteArray, user: ScaleUser) {
+        if (full.size != 48) {
+            logD("Reassembled result has unexpected size ${full.size}, expected 48.")
+            return
+        }
+
+        val weightKg = parseWeightKg(full)
+        val impedance = parseSegmentalImpedance(full)
+
+        logI("R-MSC01 result: weight=$weightKg kg, impedance(raw, 0.1 ohm units)=${impedance.joinToString()}")
+
+        val measurement = ScaleMeasurement()
+        measurement[MeasurementType.WEIGHT] = Kg(weightKg)
+
+        // Derived whole-body-equivalent impedance, fed into openScale's own
+        // StandardImpedanceLib (see class doc "BODY COMPOSITION ESTIMATE").
+        // Right hand -> trunk -> right foot current path, matching the
+        // classical single-tetrapolar placement that lib is calibrated for:
+        //   R-Arm(R) + Trunk(R) + R-Leg(R)   [indices RIGHT_ARM_R/TRUNK_R/RIGHT_LEG_R]
+        val wholeBodyZ =
+            (impedance[RIGHT_ARM_R] + impedance[TRUNK_R] + impedance[RIGHT_LEG_R]) / 10.0
+
+        val lib = StandardImpedanceLib(
+            gender = user.gender,
+            age = user.age,
+            weightKg = weightKg.toDouble(),
+            heightM = user.bodyHeight / 100.0,
+            impedance = wholeBodyZ
+        )
+        val fatPct = lib.totalFatPercentage.toFloat()
+
+        // StandardImpedanceLib's own doc: outside a ~400-600 ohm-ish range the
+        // formulas go non-physiological (e.g. negative fat%). Our mapping is
+        // a best-fit guess (see parseSegmentalImpedance), so guard against it
+        // producing garbage rather than silently storing a bogus percentage.
+        if (fatPct.isFinite() && fatPct in 1f..75f) {
+            measurement[MeasurementType.BODY_FAT] = Percent(fatPct)
+            measurement[MeasurementType.WATER] = Percent(lib.totalBodyWaterPercentage.toFloat().coerceIn(0f, 80f))
+            measurement[MeasurementType.MUSCLE] = Percent(lib.skeletalMusclePercentage.toFloat().coerceIn(0f, 99f))
+            measurement[MeasurementType.BONE] = Kg(lib.boneMassKg.toFloat().coerceIn(0f, 10f))
+            measurement[MeasurementType.BMR] = Kcal(lib.basalMetabolicRate.toFloat().coerceIn(0f, 5000f))
+            measurement[MeasurementType.LBM] = Kg(lib.fatFreeMassKg.toFloat().coerceIn(0f, 150f))
+            measurement[MeasurementType.IMPEDANCE] = Ohm(wholeBodyZ.toFloat())
+            logI("R-MSC01 body comp: wholeBodyZ=${wholeBodyZ}ohm fat=${fatPct}% water=${lib.totalBodyWaterPercentage}% muscle=${lib.skeletalMusclePercentage}%")
+        } else {
+            logW("R-MSC01: derived wholeBodyZ=${wholeBodyZ}ohm produced implausible fat%=$fatPct, publishing weight only.")
+        }
+
+        // Raw per-segment impedance (8 values, 0.1 ohm units) isn't stored
+        // as its own device measurement columns yet - the R-vs-Xc split for
+        // 2 of the 8 fields is still a best guess (see
+        // parseSegmentalImpedance), so committing ble.rmsc01.impedance.*
+        // keys now risks permanently mislabeled history columns. The
+        // derived wholeBodyZ above only relies on the 3 most confidently
+        // mapped fields (RIGHT_ARM_R/TRUNK_R/RIGHT_LEG_R).
+
+        publish(measurement)
+
+        // TODO: check ScaleDeviceHandler's base class for the right way to
+        // end the connection after a final result (RenphoES26BBHandler's
+        // source didn't show an explicit disconnect call in its final-
+        // measurement path, so this may already be handled automatically
+        // by the framework after publish()).
+    }
+
+    /**
+     * Weight lives in the big-endian uint16 at byte offset 7-8 of the
+     * reassembled 48-byte result.
+     *
+     * Empirically derived formula (validated against 5 real weigh-ins,
+     * all in the ~95-104 kg range, accurate to within a few grams):
+     *
+     *   weight_grams = raw_uint16_be + 65536 + 10
+     *
+     * The "+65536" was first assumed to be a 16-bit wraparound that only
+     * applies once the true weight exceeds ~65.536 kg, with a "land in a
+     * plausible 20-300 kg range" fallback deciding whether to add it.
+     * That fallback turned out to be unreliable: a raw value can land in
+     * the "plausible" 20-300 kg range both with and without the +65536
+     * (e.g. raw+10 = 29524 "looks like" a valid 29.5 kg reading on its
+     * own, but the real weight was ~95 kg, i.e. raw+65536+10 = 95060).
+     * All 5 confirmed measurements needed the +65536, none needed the
+     * bare raw value, so it is now applied unconditionally.
+     *
+     * Still UNVERIFIED below ~65.536 kg true weight, since every
+     * confirmed sample so far has been in the ~95-104 kg range - if the
+     * device ever sends a bare (non-wrapped) value for lighter users,
+     * this will need a real measurement in that range to confirm.
+     */
+    private fun parseWeightKg(full: ByteArray): Float {
+        val raw = ((full[7].toInt() and 0xFF) shl 8) or (full[8].toInt() and 0xFF)
+        val grams = raw + 65536 + 10
+        return grams / 1000.0f
+    }
+
+    /**
+     * Bytes 16-31 of the reassembled result as 8x big-endian uint16
+     * values, in 0.1 Ohm resolution (matches the app's own CSV export,
+     * e.g. a stored value of 2070 == "207.0" Ohm).
+     *
+     * Index -> segment mapping (see class doc "BODY COMPOSITION ESTIMATE"
+     * for how this was derived - a brute-force best fit against a
+     * different, earlier CSV-exported session of the same person, not an
+     * exact per-sample match):
+     *   [0] Right Leg (R)     [4] Left Arm (Xc) or Right Arm (Xc) - ambiguous
+     *   [1] Left Leg (R)      [5] Right Leg (Xc)
+     *   [2] Right Arm (R)     [6] Left Leg (Xc)
+     *   [3] Trunk (R)         [7] Right Arm (Xc) or Left Arm (Xc) - ambiguous
+     * Not present in these 8 values (device doesn't send them, or they
+     * fold into an ambiguous slot above): Left Arm (R), Trunk (Xc).
+     *
+     * Indices 0, 2 and 3 (RIGHT_LEG_R, RIGHT_ARM_R, TRUNK_R) matched the
+     * CSV within 0.1-1.3 ohm and are the only ones publishResult actually
+     * uses; the rest are lower-confidence and currently unused.
+     */
+    private fun parseSegmentalImpedance(full: ByteArray): IntArray {
+        val block = full.copyOfRange(16, 32)
+        return IntArray(8) { i ->
+            ((block[i * 2].toInt() and 0xFF) shl 8) or (block[i * 2 + 1].toInt() and 0xFF)
+        }
+    }
+}

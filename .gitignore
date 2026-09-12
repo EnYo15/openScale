@@ -53,6 +53,9 @@ captures/
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+.agents/
+graphify-out/
+skills-lock.json
 
 # fastlane
 fastlane/report.xml

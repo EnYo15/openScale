@@ -35,6 +35,7 @@ import com.health.openscale.core.bluetooth.scales.ScaleupHandler
 import com.health.openscale.core.bluetooth.scales.SinocareHandler
 import com.health.openscale.core.bluetooth.scales.YunmaiXHandler
 import com.health.openscale.core.bluetooth.scales.RelaxmedicHandler
+import com.health.openscale.core.bluetooth.scales.RMsc01Handler
 import com.health.openscale.core.bluetooth.scales.RobiS9Handler
 import com.health.openscale.core.bluetooth.scales.SanitasSbf72Handler
 import com.health.openscale.core.bluetooth.scales.ScaleDeviceHandler
@@ -174,6 +175,7 @@ class ScaleFactoryTest {
         assertClaimedBy(device("relaxmedic", SERVICE_FFB0), RelaxmedicHandler::class.java)
         assertClaimedBy(device("robi", SERVICE_FFB0), RobiS9Handler::class.java)
         assertClaimedBy(device("SSW532", SERVICE_FFB0), DrTrustSSW532Handler::class.java)
+        assertClaimedBy(device("R-MSC01", SERVICE_FFB0), RMsc01Handler::class.java)
 
         // The generic member of the family keeps the devices nobody else claims.
         assertClaimedBy(device("swan", SERVICE_FFB0), MGBHandler::class.java)
@@ -186,6 +188,7 @@ class ScaleFactoryTest {
             "RelaxmedicHandler",
             "RobiS9Handler",
             "DrTrustSSW532Handler",
+            "RMsc01Handler",
         )
         for (sibling in siblings) {
             assertThat(order.indexOf(sibling)).isLessThan(mgb)
