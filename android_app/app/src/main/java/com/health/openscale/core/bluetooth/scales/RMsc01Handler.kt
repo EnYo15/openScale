@@ -127,11 +127,15 @@ class RMsc01Handler : ScaleDeviceHandler() {
     // every fragment.
     private val pendingFragments = HashMap<Int, Array<ByteArray?>>()
 
-    // The scale re-sends the same finished result (identical bytes, same
-    // message id) up to 4x in a row before disconnecting - observed on a
-    // real unit, presumably for indication reliability rather than to
-    // signal new data. Track the last message id we already published so
-    // repeats don't create duplicate measurements in openScale.
+    // If the connection is left open, the scale re-sends the same finished
+    // result (identical weight/impedance payload) every ~17-27s, each time
+    // under a NEW, incremented message id - observed on a real unit via a
+    // btsnoop capture: msgId 1/2/3 all carried the same 94.95kg reading,
+    // ~26s apart, until the scale disconnected on its own after ~85s. Since
+    // the id changes on every repeat, this field only guards against a
+    // duplicate delivery of the SAME id (e.g. a stray extra indication);
+    // the real defense against the id-incrementing repeats is
+    // requestDisconnect() in publishResult() right after the first publish.
     private var lastPublishedMsgId: Int = -1
 
     override fun supportFor(device: ScannedDeviceInfo): DeviceSupport? {
@@ -303,11 +307,15 @@ class RMsc01Handler : ScaleDeviceHandler() {
 
         publish(measurement)
 
-        // TODO: check ScaleDeviceHandler's base class for the right way to
-        // end the connection after a final result (RenphoES26BBHandler's
-        // source didn't show an explicit disconnect call in its final-
-        // measurement path, so this may already be handled automatically
-        // by the framework after publish()).
+        // The scale doesn't disconnect on its own right after sending the
+        // result - a real capture showed it re-sending the identical
+        // weight/impedance payload two more times (~17-27s apart, each
+        // under a NEW incrementing msgId) before finally hanging up itself
+        // after ~85s. Since msgId changes on every repeat, lastPublishedMsgId
+        // dedup above can't catch those - only the first delivery is unique.
+        // Disconnecting immediately after the first successful publish
+        // avoids ever seeing the repeats, rather than trying to dedup them.
+        requestDisconnect()
     }
 
     /**
