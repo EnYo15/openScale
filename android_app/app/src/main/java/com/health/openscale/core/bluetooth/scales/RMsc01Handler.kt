@@ -48,13 +48,19 @@ import java.util.UUID
  *     exact - field order likely needs a small correction)
  *
  * NOT YET CONFIRMED / TODO:
- *   - The "handshake" writes to FFB1/FFB4/FFB5 are replayed verbatim
- *     from the captured session. They look like a fixed ritual rather
- *     than a real per-session cryptographic challenge (the bytes barely
- *     changed across repeated connects), but this has only been tested
- *     with recorded bytes from ONE phone/scale pair - if the scale
- *     expects something derived from its own address or a nonce, replay
- *     may fail on other units and this needs a real live test.
+ *   - The handshake writes to FFB1/FFB5 are replayed verbatim from a
+ *     captured session, each prefixed with a [2-byte round/seq][1-byte
+ *     type] header the writes below already include. Confirmed live
+ *     (2026-09-12) that this header actually matters: without it the
+ *     scale still measures and transmits fine, but silently degrades -
+ *     its trailer bytes come back as an 0xFFFFFFFF "not computed"
+ *     sentinel and its own on-device display shows weight only, exactly
+ *     like the official app never connected. With the header included,
+ *     the trailer carries real data again and the display shows the
+ *     full breakdown. Still only tested against ONE phone/scale pair -
+ *     if the scale expects something derived from its own address or a
+ *     nonce rather than a fixed replay, this may need adjusting for
+ *     other units.
  *   - Weight formula was derived only from weights in the ~95-104 kg
  *     range (all above the observed 65.536 kg wraparound point, which
  *     is now always added - see parseWeightKg). Behavior for users
@@ -109,12 +115,22 @@ class RMsc01Handler : ScaleDeviceHandler() {
 
         // Handshake bytes replayed verbatim from the captured session.
         // See class doc: unverified whether these generalize to other units.
+        //
+        // A btsnoop diff against the official "Morpho Scan" app found every
+        // FFB5 write actually carries a 3-byte header openScale wasn't
+        // sending: [2-byte round/seq][0x17 "handshake config" type byte],
+        // THEN the bytes below (which already start with their own 00/01
+        // sub-step marker). Likewise the FFB1 write carries a 2-byte
+        // round/seq header before the bytes below. Confirmed live (see
+        // class doc) that including this header is what makes the scale
+        // treat the connection as a full app session - its own on-device
+        // display only shows the full breakdown with it present.
         private val HANDSHAKE_FFB5_STEP1 =
-            hexToBytes("00be6aa5280e003c01b524909e26ac231c")
+            hexToBytes("000017" + "00be6aa5280e003c01b524909e26ac231c")
         private val HANDSHAKE_FFB5_STEP2 =
-            hexToBytes("01280f060fcbcc010004")
+            hexToBytes("000017" + "01280f060fcbcc010004")
         private val HANDSHAKE_FFB1_STEP1 =
-            hexToBytes("0300b0000010")
+            hexToBytes("0100" + "0300b0000010")
 
         private fun hexToBytes(hex: String): ByteArray =
             ByteArray(hex.length / 2) { i ->
