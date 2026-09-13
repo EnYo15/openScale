@@ -43,15 +43,20 @@ import java.util.UUID
  *   - Final-result framing (3 indication fragments -> 48-byte payload)
  *   - Weight decoding formula (accurate to +/- a few grams; the
  *     +65536 offset is now applied unconditionally - see parseWeightKg)
- *   - Segmental bio-impedance field order (6 of 8 fields matched the
- *     app's own CSV export EXACTLY, the other 2 closely - see
+ *   - Segmental bio-impedance BYTE ORDER (which of the 8 raw uint16 fields
+ *     corresponds to which CSV column/half - 6 of 8 matched the app's own
+ *     CSV export EXACTLY, the other 2 closely - see
  *     parseSegmentalImpedance). Verified via TWO independent SAME-SESSION
  *     comparisons (95.00 kg and 102.5 kg weigh-ins from one btsnoop
  *     capture, matched against their own CSV rows from the same
  *     session/export - see docs/rmsc01-verification/), which is a much
  *     stronger check than the earlier cross-session guess this replaces:
  *     same-session means no drift from a different stance/hydration
- *     between the capture and the CSV it's checked against.
+ *     between the capture and the CSV it's checked against. NOTE: this
+ *     confirms which byte goes with which CSV column, NOT what that
+ *     column physically represents - see the Xc doubt under NOT YET
+ *     CONFIRMED below, which applies to 4 of these 8 fields' semantic
+ *     labels, not to the byte-order mapping itself.
  *
  * NOT YET CONFIRMED / TODO:
  *   - The handshake writes to FFB1/FFB5 are replayed verbatim from a
@@ -81,6 +86,20 @@ import java.util.UUID
  *     sub-fields (Left Arm R, Trunk Xc) have no matching raw field at
  *     all - the scale appears to simply not send them. Do not guess
  *     those two from the 8 values that are present.
+ *   - "Xc" on 4 of the 8 fields (LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC/
+ *     RIGHT_LEG_XC) is probably a WRONG LABEL, found while building (and
+ *     reverting) a phase-angle feature: atan(Xc/R) computed per segment
+ *     from real CSV data comes out to ~35-41 degrees for every single
+ *     segment, consistently - physiologically impossible for real BIA
+ *     reactance (healthy-adult phase angle is roughly 3-10 degrees). The
+ *     byte-order match to the CSV's second number per pair is still
+ *     solid (see CONFIRMED above), only the assumption that this second
+ *     number IS reactance is now doubted - it was inherited unchecked
+ *     from an earlier session. A same-ish-magnitude second resistance
+ *     reading (e.g. a second measurement frequency) fits the observed
+ *     ~12-14% gap between the two numbers much better than reactance
+ *     would, but this is unconfirmed - don't build anything on "Xc"
+ *     meaning reactance without checking further first.
  *
  * BODY COMPOSITION ESTIMATE (added without Renpho's own formula, which
  * would require decompiling the official app - not done here):
@@ -90,10 +109,11 @@ import java.util.UUID
  *   StandardImpedanceLib (Sun et al. / Janssen et al. formulas - see
  *   that class's doc and DrTrustSSW532Handler for the same pattern on a
  *   sibling 0xFFB0 device). That lib only accepts a single resistance
- *   value (no reactance/Xc input, no phase-angle formulas), so the 4 Xc
- *   fields decoded below (LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC/
- *   RIGHT_LEG_XC) aren't used for the estimate - only stored implicitly
- *   via the raw log line, not as their own measurement columns.
+ *   value (no phase-angle formulas), so the other 4 decoded fields below
+ *   (LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC/RIGHT_LEG_XC - "Xc" naming now
+ *   doubted, see NOT YET CONFIRMED) aren't used for the estimate - only
+ *   stored implicitly via the raw log line, not as their own measurement
+ *   columns.
  *   Sanity-checked against the CSV cross-session comparison used before
  *   the same-session verification (see CONFIRMED above): ~435 ohm
  *   derived vs. Renpho's reported 21.1% body fat / 57.9% water / 45.5%
@@ -125,8 +145,12 @@ class RMsc01Handler : ScaleDeviceHandler() {
         // LEFT_LEG_R/RIGHT_LEG_R/LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC
         // matched their CSV counterpart exactly in both samples;
         // TRUNK_R and RIGHT_LEG_XC were close but consistently a few ohm
-        // low, not exact. LEFT_ARM_R and Trunk Xc have no corresponding
-        // raw field at all - the scale doesn't send them.
+        // low, not exact. LEFT_ARM_R and Trunk "Xc" have no corresponding
+        // raw field at all - the scale doesn't send them. The "_XC" suffix
+        // on 4 of these is a probably-wrong label inherited unchecked from
+        // an earlier session - the byte positions are confirmed, but this
+        // is very likely NOT reactance (see parseSegmentalImpedance's doc
+        // and the note in publishResult for why).
         private const val RIGHT_ARM_R = 0
         private const val LEFT_LEG_R = 1
         private const val RIGHT_LEG_R = 2
@@ -347,8 +371,21 @@ class RMsc01Handler : ScaleDeviceHandler() {
         // matches, so committing ble.rmsc01.impedance.* keys now risks
         // locking in slightly-off history columns. The derived wholeBodyZ
         // above uses the 4 most confidently mapped R fields (RIGHT_ARM_R/
-        // TRUNK_R/RIGHT_LEG_R/LEFT_LEG_R); the 4 Xc fields aren't used at
-        // all since StandardImpedanceLib has no reactance input.
+        // TRUNK_R/RIGHT_LEG_R/LEFT_LEG_R); the 4 "Xc" fields aren't used at
+        // all. A phase-angle metric derived from them (atan(Xc/R)) was
+        // tried and reverted: computed per-segment it comes out to ~35-41
+        // degrees for every segment, consistently, against real captured
+        // data - physiologically impossible for actual BIA reactance
+        // (healthy-adult range is roughly 3-10 degrees). That means the
+        // "Xc" label on these 4 fields (LEFT_ARM_XC/RIGHT_ARM_XC/
+        // LEFT_LEG_XC/RIGHT_LEG_XC and parseSegmentalImpedance's doc) is
+        // probably wrong - inherited from an earlier assumption that the
+        // second number in each CSV "R/Xc" pair is reactance, never
+        // independently checked until now. More likely explanation: a
+        // second-frequency resistance reading (the two numbers differ by
+        // a roughly constant ~12-14%, not the small fraction real Xc
+        // would be relative to R) - unconfirmed, needs its own
+        // investigation before these 4 fields are used for anything.
 
         publish(measurement)
 
@@ -412,16 +449,31 @@ class RMsc01Handler : ScaleDeviceHandler() {
      *                        11.0 vs CSV 12.6 ohm; 102.5kg: raw 14.6 vs
      *                        CSV 15.3 ohm) - a real, repeatable offset,
      *                        not sample noise, cause unknown
-     *   [4] Left Arm (Xc)  - exact match, both samples
-     *   [5] Right Arm (Xc) - exact match, both samples
-     *   [6] Left Leg (Xc)  - exact match, both samples
-     *   [7] Right Leg (Xc) - close but not exact, same "consistently
+     *   [4] Left Arm ("Xc")  - exact match, both samples
+     *   [5] Right Arm ("Xc") - exact match, both samples
+     *   [6] Left Leg ("Xc")  - exact match, both samples
+     *   [7] Right Leg ("Xc") - close but not exact, same "consistently
      *                        lower" pattern as Trunk R (95kg: raw 180.6
      *                        vs CSV 189.4 ohm; 102.5kg: raw 181.9 vs CSV
      *                        185.5 ohm)
      * Not present in these 8 values in either sample (device doesn't
      * send them - do NOT try to guess them from the 8 values above):
-     *   Left Arm (R), Trunk (Xc)
+     *   Left Arm (R), Trunk ("Xc")
+     *
+     * "Xc" in quotes above on purpose: the BYTE ORDER match against the
+     * CSV's second number per R/"Xc" pair is solid (see above), but that
+     * second number is probably NOT reactance. Building a phase-angle
+     * metric (atan(Xc/R)) from indices 4-7 and RIGHT_ARM_R/RIGHT_LEG_R/
+     * LEFT_LEG_R gave ~35-41 degrees per segment, consistently, against
+     * real CSV data - real BIA reactance never produces a healthy-adult
+     * phase angle anywhere near that (normal range: roughly 3-10
+     * degrees). So whatever this second number is, it isn't reactance in
+     * the usual sense - possibly a second-frequency resistance reading
+     * instead (the two numbers differ by a roughly constant ~12-14%,
+     * consistent with two resistance readings, not with real Xc which
+     * would be much smaller relative to R). Unconfirmed either way - the
+     * "Xc" indices/names are kept because the byte positions are right,
+     * not because the physical meaning is settled.
      *
      * This corrects an earlier cross-session-only guess that had
      * RIGHT_ARM_R and RIGHT_LEG_R swapped (indices 0 and 2) - a
