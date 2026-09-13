@@ -52,11 +52,25 @@ import java.util.UUID
  *     session/export - see docs/rmsc01-verification/), which is a much
  *     stronger check than the earlier cross-session guess this replaces:
  *     same-session means no drift from a different stance/hydration
- *     between the capture and the CSV it's checked against. NOTE: this
- *     confirms which byte goes with which CSV column, NOT what that
- *     column physically represents - see the Xc doubt under NOT YET
- *     CONFIRMED below, which applies to 4 of these 8 fields' semantic
- *     labels, not to the byte-order mapping itself.
+ *     between the capture and the CSV it's checked against.
+ *   - What the 8 fields physically ARE: RENPHO's own product documentation
+ *     confirms the R-MSC01 uses DF-BIA (Dual-Frequency Bioelectrical
+ *     Impedance Analysis) at 20kHz and 100kHz - low frequency can't cross
+ *     cell membranes (extracellular fluid only, higher resistance), high
+ *     frequency does (extra+intracellular, lower resistance). That is the
+ *     classical clinical R0/R-infinity pair (Cole-Cole model), and it
+ *     matches our data exactly: each segment's two CSV numbers differ by
+ *     a fairly constant ~12-14%, consistent with published R0/R-infinity
+ *     ratios, and NOT with real bioimpedance reactance (Xc), which would
+ *     be much smaller relative to R and would never produce the
+ *     physiologically-impossible ~35-41 degree phase angle a genuine-Xc
+ *     assumption gave when tested (see BODY COMPOSITION ESTIMATE below).
+ *     So RIGHT_ARM_R/TRUNK_R/RIGHT_LEG_R/LEFT_LEG_R are each segment's
+ *     20kHz (low-frequency) resistance, and RIGHT_ARM_R_HF/LEFT_ARM_R_HF/
+ *     RIGHT_LEG_R_HF/LEFT_LEG_R_HF (formerly named *_XC - renamed once
+ *     this was confirmed) are the matching 100kHz (high-frequency)
+ *     resistance - a second, genuine, per-segment resistance reading,
+ *     not reactance.
  *
  * NOT YET CONFIRMED / TODO:
  *   - The handshake writes to FFB1/FFB5 are replayed verbatim from a
@@ -80,40 +94,49 @@ import java.util.UUID
  *     matches (see CONFIRMED above / parseSegmentalImpedance), but still
  *     from a SINGLE device/person across one capture file - a third
  *     sample from a different unit or body type would further rule out
- *     coincidence. 2 of the 8 fields (TRUNK_R, RIGHT_LEG_XC) are close
+ *     coincidence. 2 of the 8 fields (TRUNK_R, RIGHT_LEG_R_HF) are close
  *     but not exact in both samples (consistently a few ohm LOW vs the
  *     CSV, not random noise - see parseSegmentalImpedance), and 2 CSV
- *     sub-fields (Left Arm R, Trunk Xc) have no matching raw field at
- *     all - the scale appears to simply not send them. Do not guess
- *     those two from the 8 values that are present.
- *   - "Xc" on 4 of the 8 fields (LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC/
- *     RIGHT_LEG_XC) is probably a WRONG LABEL, found while building (and
- *     reverting) a phase-angle feature: atan(Xc/R) computed per segment
- *     from real CSV data comes out to ~35-41 degrees for every single
- *     segment, consistently - physiologically impossible for real BIA
- *     reactance (healthy-adult phase angle is roughly 3-10 degrees). The
- *     byte-order match to the CSV's second number per pair is still
- *     solid (see CONFIRMED above), only the assumption that this second
- *     number IS reactance is now doubted - it was inherited unchecked
- *     from an earlier session. A same-ish-magnitude second resistance
- *     reading (e.g. a second measurement frequency) fits the observed
- *     ~12-14% gap between the two numbers much better than reactance
- *     would, but this is unconfirmed - don't build anything on "Xc"
- *     meaning reactance without checking further first.
+ *     sub-fields (Left Arm's 20kHz R, Trunk's 100kHz R) have no matching
+ *     raw field at all - the scale appears to simply not send them. Do
+ *     not guess those two from the 8 values that are present... except:
+ *   - Left Arm's missing 20kHz R is approximated from its 100kHz
+ *     counterpart (LEFT_ARM_R_HF, index 4 - a genuine per-limb reading,
+ *     see CONFIRMED above) in estimateLeftArmR, using the 100kHz/20kHz
+ *     ratio of the 3 limbs where BOTH are known - the same R-infinity/R0
+ *     relationship any dual-frequency BIA device relies on, not a guess
+ *     specific to us. Checked against both same-session CSV samples:
+ *     95.00 kg gave a 1.5 ohm error (211.2 vs actual 209.7), 102.5 kg
+ *     gave a 0.4 ohm error (210.2 vs actual 210.6) - noticeably better
+ *     than a naive Left Arm ~= Right Arm symmetry guess (2.6 ohm / 1.2
+ *     ohm error on the same two samples). Wired into wholeBodyZ below
+ *     (averaged with Right Arm, mirroring the legs). Still only one
+ *     person/device though (both samples are the same capture) - the
+ *     ~0.87 ratio itself is unverified across body types, which is why
+ *     estimateLeftArmR falls back to Right Arm alone if the estimate
+ *     looks implausible rather than trusting it unconditionally.
  *
  * BODY COMPOSITION ESTIMATE (added without Renpho's own formula, which
  * would require decompiling the official app - not done here):
  *   publishResult derives a single "whole-body-equivalent" impedance
- *   (RIGHT_ARM_R + TRUNK_R + avg(RIGHT_LEG_R, LEFT_LEG_R), i.e. right
- *   arm + trunk + both legs averaged) and feeds it into openScale's own
- *   StandardImpedanceLib (Sun et al. / Janssen et al. formulas - see
- *   that class's doc and DrTrustSSW532Handler for the same pattern on a
- *   sibling 0xFFB0 device). That lib only accepts a single resistance
- *   value (no phase-angle formulas), so the other 4 decoded fields below
- *   (LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC/RIGHT_LEG_XC - "Xc" naming now
- *   doubted, see NOT YET CONFIRMED) aren't used for the estimate - only
- *   stored implicitly via the raw log line, not as their own measurement
- *   columns.
+ *   (avg(RIGHT_ARM_R, estimated Left Arm R) + TRUNK_R +
+ *   avg(RIGHT_LEG_R, LEFT_LEG_R), i.e. both arms averaged + trunk + both
+ *   legs averaged - see estimateLeftArmR for how the never-sent Left Arm
+ *   20kHz value is approximated from a 100kHz reading) and feeds it into
+ *   openScale's own StandardImpedanceLib (Sun et al. / Janssen et al.
+ *   formulas - see that class's doc and DrTrustSSW532Handler for the
+ *   same pattern on a sibling 0xFFB0 device). That lib is a single-
+ *   frequency model with no phase-angle formulas, so the 4 100kHz fields
+ *   (RIGHT_ARM_R_HF/LEFT_ARM_R_HF/RIGHT_LEG_R_HF/LEFT_LEG_R_HF) never go
+ *   into it directly - 3 of them only feed estimateLeftArmR's ratio, and
+ *   LEFT_ARM_R_HF only ever appears as that estimate's input, converted
+ *   to a 20kHz-equivalent value before use. A phase-angle metric
+ *   (atan(Xc/R)) was tried first, built on the wrong assumption that
+ *   these were reactance rather than a second frequency's resistance -
+ *   reverted after it produced a physiologically-impossible ~35-41
+ *   degrees per segment against real data, which is what led to
+ *   identifying them as the 100kHz DF-BIA channel instead (see CONFIRMED
+ *   above).
  *   Sanity-checked against the CSV cross-session comparison used before
  *   the same-session verification (see CONFIRMED above): ~435 ohm
  *   derived vs. Renpho's reported 21.1% body fat / 57.9% water / 45.5%
@@ -142,23 +165,26 @@ class RMsc01Handler : ScaleDeviceHandler() {
         // Indices into parseSegmentalImpedance's result - see that function's
         // doc for the full mapping, confidence notes and how it was
         // verified (two same-session CSV comparisons). RIGHT_ARM_R/
-        // LEFT_LEG_R/RIGHT_LEG_R/LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC
+        // LEFT_LEG_R/RIGHT_LEG_R/LEFT_ARM_R_HF/RIGHT_ARM_R_HF/LEFT_LEG_R_HF
         // matched their CSV counterpart exactly in both samples;
-        // TRUNK_R and RIGHT_LEG_XC were close but consistently a few ohm
-        // low, not exact. LEFT_ARM_R and Trunk "Xc" have no corresponding
-        // raw field at all - the scale doesn't send them. The "_XC" suffix
-        // on 4 of these is a probably-wrong label inherited unchecked from
-        // an earlier session - the byte positions are confirmed, but this
-        // is very likely NOT reactance (see parseSegmentalImpedance's doc
-        // and the note in publishResult for why).
+        // TRUNK_R and RIGHT_LEG_R_HF were close but consistently a few ohm
+        // low, not exact. Left Arm's 20kHz R and Trunk's 100kHz R have no
+        // corresponding raw field at all - the scale doesn't send them
+        // (Left Arm's 20kHz R can be approximated from LEFT_ARM_R_HF
+        // though - see class doc NOT YET CONFIRMED). The *_R fields are
+        // each segment's 20kHz (low-frequency) resistance, the *_R_HF
+        // fields its 100kHz (high-frequency) resistance - confirmed via
+        // RENPHO's own DF-BIA product spec, see class doc CONFIRMED. Was
+        // named *_XC (assumed reactance) until that was checked and
+        // found wrong; renamed once the real DF-BIA source was found.
         private const val RIGHT_ARM_R = 0
         private const val LEFT_LEG_R = 1
         private const val RIGHT_LEG_R = 2
         private const val TRUNK_R = 3
-        private const val LEFT_ARM_XC = 4
-        private const val RIGHT_ARM_XC = 5
-        private const val LEFT_LEG_XC = 6
-        private const val RIGHT_LEG_XC = 7
+        private const val LEFT_ARM_R_HF = 4
+        private const val RIGHT_ARM_R_HF = 5
+        private const val LEFT_LEG_R_HF = 6
+        private const val RIGHT_LEG_R_HF = 7
 
         // Handshake bytes replayed verbatim from the captured session.
         // See class doc: unverified whether these generalize to other units.
@@ -326,15 +352,28 @@ class RMsc01Handler : ScaleDeviceHandler() {
         val measurement = ScaleMeasurement()
         measurement[MeasurementType.WEIGHT] = Kg(weightKg)
 
+        // Left Arm's 20kHz R (real per-person, but never present, see
+        // parseSegmentalImpedance) approximated from its 100kHz reading -
+        // see estimateLeftArmR's doc. null if the estimate isn't plausible,
+        // in which case wholeBodyZ below falls back to Right Arm alone.
+        val leftArmREstimate = estimateLeftArmR(impedance)
+        val armR = if (leftArmREstimate != null) {
+            logD("R-MSC01: estimated Left Arm 20kHz R = ${leftArmREstimate / 10.0} ohm")
+            (impedance[RIGHT_ARM_R] + leftArmREstimate) / 2.0
+        } else {
+            logD("R-MSC01: Left Arm R estimate implausible, using Right Arm alone.")
+            impedance[RIGHT_ARM_R].toDouble()
+        }
+
         // Derived whole-body-equivalent impedance, fed into openScale's own
         // StandardImpedanceLib (see class doc "BODY COMPOSITION ESTIMATE").
-        // Right arm + trunk + both legs averaged - both legs are now
-        // confidently mapped (see parseSegmentalImpedance), so average
-        // them instead of using only the right leg for a more
-        // representative whole-body path:
-        //   R-Arm(R) + Trunk(R) + avg(R-Leg(R), L-Leg(R))
+        // Both arms averaged + trunk + both legs averaged - same treatment
+        // on both sides now that Left Arm has an estimate to average with
+        // Right Arm, mirroring the legs (both directly measured, see
+        // parseSegmentalImpedance):
+        //   avg(R-Arm(R), L-Arm(R) estimate) + Trunk(R) + avg(R-Leg(R), L-Leg(R))
         val wholeBodyZ =
-            (impedance[RIGHT_ARM_R] + impedance[TRUNK_R] +
+            (armR + impedance[TRUNK_R] +
                 (impedance[RIGHT_LEG_R] + impedance[LEFT_LEG_R]) / 2.0) / 10.0
 
         val lib = StandardImpedanceLib(
@@ -370,22 +409,18 @@ class RMsc01Handler : ScaleDeviceHandler() {
         // only from one device/person, and 2 of the 8 fields aren't exact
         // matches, so committing ble.rmsc01.impedance.* keys now risks
         // locking in slightly-off history columns. The derived wholeBodyZ
-        // above uses the 4 most confidently mapped R fields (RIGHT_ARM_R/
-        // TRUNK_R/RIGHT_LEG_R/LEFT_LEG_R); the 4 "Xc" fields aren't used at
-        // all. A phase-angle metric derived from them (atan(Xc/R)) was
-        // tried and reverted: computed per-segment it comes out to ~35-41
-        // degrees for every segment, consistently, against real captured
-        // data - physiologically impossible for actual BIA reactance
-        // (healthy-adult range is roughly 3-10 degrees). That means the
-        // "Xc" label on these 4 fields (LEFT_ARM_XC/RIGHT_ARM_XC/
-        // LEFT_LEG_XC/RIGHT_LEG_XC and parseSegmentalImpedance's doc) is
-        // probably wrong - inherited from an earlier assumption that the
-        // second number in each CSV "R/Xc" pair is reactance, never
-        // independently checked until now. More likely explanation: a
-        // second-frequency resistance reading (the two numbers differ by
-        // a roughly constant ~12-14%, not the small fraction real Xc
-        // would be relative to R) - unconfirmed, needs its own
-        // investigation before these 4 fields are used for anything.
+        // above uses the 4 20kHz R fields (RIGHT_ARM_R/TRUNK_R/
+        // RIGHT_LEG_R/LEFT_LEG_R); the 4 100kHz fields (*_R_HF) aren't
+        // used at all - StandardImpedanceLib is single-frequency only. A
+        // phase-angle metric (atan(Xc/R)) was tried first assuming these
+        // were reactance and reverted: computed per-segment it came out
+        // to ~35-41 degrees for every segment against real captured data
+        // - physiologically impossible for actual BIA reactance (a
+        // healthy adult's is roughly 3-10 degrees). That's what led to
+        // checking RENPHO's own product spec, confirming the R-MSC01
+        // uses DF-BIA (dual-frequency BIA, 20kHz + 100kHz) - these 4
+        // fields are simply a second, real resistance reading at 100kHz,
+        // not reactance (see class doc CONFIRMED).
 
         publish(measurement)
 
@@ -449,31 +484,29 @@ class RMsc01Handler : ScaleDeviceHandler() {
      *                        11.0 vs CSV 12.6 ohm; 102.5kg: raw 14.6 vs
      *                        CSV 15.3 ohm) - a real, repeatable offset,
      *                        not sample noise, cause unknown
-     *   [4] Left Arm ("Xc")  - exact match, both samples
-     *   [5] Right Arm ("Xc") - exact match, both samples
-     *   [6] Left Leg ("Xc")  - exact match, both samples
-     *   [7] Right Leg ("Xc") - close but not exact, same "consistently
+     *   [4] Left Arm (100kHz R)  - exact match, both samples
+     *   [5] Right Arm (100kHz R) - exact match, both samples
+     *   [6] Left Leg (100kHz R)  - exact match, both samples
+     *   [7] Right Leg (100kHz R) - close but not exact, same "consistently
      *                        lower" pattern as Trunk R (95kg: raw 180.6
      *                        vs CSV 189.4 ohm; 102.5kg: raw 181.9 vs CSV
      *                        185.5 ohm)
      * Not present in these 8 values in either sample (device doesn't
-     * send them - do NOT try to guess them from the 8 values above):
-     *   Left Arm (R), Trunk ("Xc")
+     * send them - do NOT try to guess them from the 8 values above,
+     * except Left Arm's 20kHz R - see class doc NOT YET CONFIRMED for an
+     * estimate derived from its 100kHz value instead):
+     *   Left Arm (20kHz R), Trunk (100kHz R)
      *
-     * "Xc" in quotes above on purpose: the BYTE ORDER match against the
-     * CSV's second number per R/"Xc" pair is solid (see above), but that
-     * second number is probably NOT reactance. Building a phase-angle
-     * metric (atan(Xc/R)) from indices 4-7 and RIGHT_ARM_R/RIGHT_LEG_R/
-     * LEFT_LEG_R gave ~35-41 degrees per segment, consistently, against
-     * real CSV data - real BIA reactance never produces a healthy-adult
-     * phase angle anywhere near that (normal range: roughly 3-10
-     * degrees). So whatever this second number is, it isn't reactance in
-     * the usual sense - possibly a second-frequency resistance reading
-     * instead (the two numbers differ by a roughly constant ~12-14%,
-     * consistent with two resistance readings, not with real Xc which
-     * would be much smaller relative to R). Unconfirmed either way - the
-     * "Xc" indices/names are kept because the byte positions are right,
-     * not because the physical meaning is settled.
+     * These 8 values are all RESISTANCE, not (R, reactance) pairs as
+     * first assumed: indices 0-3 are each segment's 20kHz resistance,
+     * indices 4-7 the matching 100kHz resistance - confirmed via
+     * RENPHO's own product documentation, which states the R-MSC01 uses
+     * DF-BIA (Dual-Frequency Bioelectrical Impedance Analysis) at 20kHz
+     * and 100kHz (see class doc CONFIRMED for the full reasoning,
+     * including how the wrong "Xc" assumption was caught: it produced a
+     * physiologically-impossible ~35-41 degree phase angle when tested
+     * against real data via atan(Xc/R), which is what prompted checking
+     * RENPHO's own spec instead of continuing to assume reactance).
      *
      * This corrects an earlier cross-session-only guess that had
      * RIGHT_ARM_R and RIGHT_LEG_R swapped (indices 0 and 2) - a
@@ -493,5 +526,42 @@ class RMsc01Handler : ScaleDeviceHandler() {
         return IntArray(8) { i ->
             ((block[i * 2].toInt() and 0xFF) shl 8) or (block[i * 2 + 1].toInt() and 0xFF)
         }
+    }
+
+    /**
+     * Left Arm's 20kHz resistance is the one segment value the scale never
+     * sends (see parseSegmentalImpedance doc) - but its 100kHz counterpart
+     * (LEFT_ARM_R_HF) is real, per-person data, and the R-MSC01's DF-BIA
+     * measurement (20kHz + 100kHz, confirmed via RENPHO's own product spec
+     * - see class doc CONFIRMED) means every segment's 100kHz/20kHz ratio
+     * reflects the same underlying R0/R-infinity relationship. So Left
+     * Arm's missing 20kHz value can be approximated from its 100kHz value
+     * using the average ratio of the 3 limbs where both are known:
+     *
+     *   estimated Left Arm 20kHz R =
+     *     LEFT_ARM_R_HF / avg(RIGHT_ARM_R_HF/RIGHT_ARM_R,
+     *                          LEFT_LEG_R_HF/LEFT_LEG_R,
+     *                          RIGHT_LEG_R_HF/RIGHT_LEG_R)
+     *
+     * Checked against both known same-session CSV samples: 1.5 ohm error
+     * at 95.00 kg, 0.4 ohm error at 102.5 kg - see class doc CONFIRMED.
+     * Same single-person/device caveat as the rest of this file: the
+     * ~0.87 ratio itself is unverified across different body types.
+     *
+     * Returns null (caller falls back to Right Arm alone) if the ratio
+     * can't be computed sanely, or the estimate lands outside a loose
+     * plausible range for a limb's resistance (50-500 ohm) - guards
+     * against a corrupt/zero reading rather than storing garbage.
+     */
+    private fun estimateLeftArmR(impedance: IntArray): Double? {
+        val avgRatio = (
+            impedance[RIGHT_ARM_R_HF].toDouble() / impedance[RIGHT_ARM_R] +
+                impedance[LEFT_LEG_R_HF].toDouble() / impedance[LEFT_LEG_R] +
+                impedance[RIGHT_LEG_R_HF].toDouble() / impedance[RIGHT_LEG_R]
+            ) / 3.0
+        if (!avgRatio.isFinite() || avgRatio <= 0.0) return null
+
+        val estimate = impedance[LEFT_ARM_R_HF] / avgRatio
+        return estimate.takeIf { it.isFinite() && it in 500.0..5000.0 }
     }
 }
