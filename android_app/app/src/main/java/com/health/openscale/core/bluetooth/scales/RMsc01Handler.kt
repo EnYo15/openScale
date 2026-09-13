@@ -43,9 +43,15 @@ import java.util.UUID
  *   - Final-result framing (3 indication fragments -> 48-byte payload)
  *   - Weight decoding formula (accurate to +/- a few grams; the
  *     +65536 offset is now applied unconditionally - see parseWeightKg)
- *   - Segmental bio-impedance raw values (6 of 8 fields matched exactly
- *     against the app's own CSV export; the other 2 were close but not
- *     exact - field order likely needs a small correction)
+ *   - Segmental bio-impedance field order (6 of 8 fields matched the
+ *     app's own CSV export EXACTLY, the other 2 closely - see
+ *     parseSegmentalImpedance). Verified via TWO independent SAME-SESSION
+ *     comparisons (95.00 kg and 102.5 kg weigh-ins from one btsnoop
+ *     capture, matched against their own CSV rows from the same
+ *     session/export - see docs/rmsc01-verification/), which is a much
+ *     stronger check than the earlier cross-session guess this replaces:
+ *     same-session means no drift from a different stance/hydration
+ *     between the capture and the CSV it's checked against.
  *
  * NOT YET CONFIRMED / TODO:
  *   - The handshake writes to FFB1/FFB5 are replayed verbatim from a
@@ -65,30 +71,37 @@ import java.util.UUID
  *     range (all above the observed 65.536 kg wraparound point, which
  *     is now always added - see parseWeightKg). Behavior for users
  *     below ~65.536 kg is still unverified.
- *   - Segmental impedance field order: only a BEST-FIT GUESS, found by
- *     brute-force matching a live 95.11 kg reading's 8 raw values against
- *     the official app's CSV export of a DIFFERENT (earlier) ~95.00 kg
- *     session of the same person - not the same weigh-in, so this is a
- *     cross-session approximation, not an exact per-sample match. 3 of 8
- *     fields (RIGHT_ARM_R, TRUNK_R, RIGHT_LEG_R - the ones actually used
- *     below) matched within 0.1-1.3 ohm; the remaining 5 (left-side +
- *     reactance fields) fit less precisely or are ambiguous. See
- *     parseSegmentalImpedance.
+ *   - Segmental impedance field order is now backed by two same-session
+ *     matches (see CONFIRMED above / parseSegmentalImpedance), but still
+ *     from a SINGLE device/person across one capture file - a third
+ *     sample from a different unit or body type would further rule out
+ *     coincidence. 2 of the 8 fields (TRUNK_R, RIGHT_LEG_XC) are close
+ *     but not exact in both samples (consistently a few ohm LOW vs the
+ *     CSV, not random noise - see parseSegmentalImpedance), and 2 CSV
+ *     sub-fields (Left Arm R, Trunk Xc) have no matching raw field at
+ *     all - the scale appears to simply not send them. Do not guess
+ *     those two from the 8 values that are present.
  *
  * BODY COMPOSITION ESTIMATE (added without Renpho's own formula, which
  * would require decompiling the official app - not done here):
  *   publishResult derives a single "whole-body-equivalent" impedance
- *   (right hand -> trunk -> right foot path: RIGHT_ARM_R + TRUNK_R +
- *   RIGHT_LEG_R) and feeds it into openScale's own StandardImpedanceLib
- *   (Sun et al. / Janssen et al. formulas - see that class's doc and
- *   DrTrustSSW532Handler for the same pattern on a sibling 0xFFB0
- *   device). Sanity-checked against the CSV cross-session comparison
- *   above: ~435 ohm derived vs. Renpho's reported 21.1% body fat /
- *   57.9% water / 45.5% skeletal muscle produced 25.2% / 54.3% / 38.6%
- *   respectively - same ballpark and physiologically plausible, but NOT
- *   a match. This is expected and fine for trend tracking, but do not
- *   expect these numbers to agree with the Renpho app's own values -
- *   they use proprietary coefficients we don't have.
+ *   (RIGHT_ARM_R + TRUNK_R + avg(RIGHT_LEG_R, LEFT_LEG_R), i.e. right
+ *   arm + trunk + both legs averaged) and feeds it into openScale's own
+ *   StandardImpedanceLib (Sun et al. / Janssen et al. formulas - see
+ *   that class's doc and DrTrustSSW532Handler for the same pattern on a
+ *   sibling 0xFFB0 device). That lib only accepts a single resistance
+ *   value (no reactance/Xc input, no phase-angle formulas), so the 4 Xc
+ *   fields decoded below (LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC/
+ *   RIGHT_LEG_XC) aren't used for the estimate - only stored implicitly
+ *   via the raw log line, not as their own measurement columns.
+ *   Sanity-checked against the CSV cross-session comparison used before
+ *   the same-session verification (see CONFIRMED above): ~435 ohm
+ *   derived vs. Renpho's reported 21.1% body fat / 57.9% water / 45.5%
+ *   skeletal muscle produced 25.2% / 54.3% / 38.6% respectively - same
+ *   ballpark and physiologically plausible, but NOT a match. This is
+ *   expected and fine for trend tracking, but do not expect these
+ *   numbers to agree with the Renpho app's own values - they use
+ *   proprietary coefficients we don't have.
  * ---------------------------------------------------------------------
  */
 class RMsc01Handler : ScaleDeviceHandler() {
@@ -107,11 +120,21 @@ class RMsc01Handler : ScaleDeviceHandler() {
         private const val TAG = "RMsc01Handler"
 
         // Indices into parseSegmentalImpedance's result - see that function's
-        // doc for the full mapping and confidence notes. Only the 3 used in
-        // publishResult's wholeBodyZ are named; the rest stay unused/unnamed.
-        private const val RIGHT_LEG_R = 0
-        private const val RIGHT_ARM_R = 2
+        // doc for the full mapping, confidence notes and how it was
+        // verified (two same-session CSV comparisons). RIGHT_ARM_R/
+        // LEFT_LEG_R/RIGHT_LEG_R/LEFT_ARM_XC/RIGHT_ARM_XC/LEFT_LEG_XC
+        // matched their CSV counterpart exactly in both samples;
+        // TRUNK_R and RIGHT_LEG_XC were close but consistently a few ohm
+        // low, not exact. LEFT_ARM_R and Trunk Xc have no corresponding
+        // raw field at all - the scale doesn't send them.
+        private const val RIGHT_ARM_R = 0
+        private const val LEFT_LEG_R = 1
+        private const val RIGHT_LEG_R = 2
         private const val TRUNK_R = 3
+        private const val LEFT_ARM_XC = 4
+        private const val RIGHT_ARM_XC = 5
+        private const val LEFT_LEG_XC = 6
+        private const val RIGHT_LEG_XC = 7
 
         // Handshake bytes replayed verbatim from the captured session.
         // See class doc: unverified whether these generalize to other units.
@@ -281,11 +304,14 @@ class RMsc01Handler : ScaleDeviceHandler() {
 
         // Derived whole-body-equivalent impedance, fed into openScale's own
         // StandardImpedanceLib (see class doc "BODY COMPOSITION ESTIMATE").
-        // Right hand -> trunk -> right foot current path, matching the
-        // classical single-tetrapolar placement that lib is calibrated for:
-        //   R-Arm(R) + Trunk(R) + R-Leg(R)   [indices RIGHT_ARM_R/TRUNK_R/RIGHT_LEG_R]
+        // Right arm + trunk + both legs averaged - both legs are now
+        // confidently mapped (see parseSegmentalImpedance), so average
+        // them instead of using only the right leg for a more
+        // representative whole-body path:
+        //   R-Arm(R) + Trunk(R) + avg(R-Leg(R), L-Leg(R))
         val wholeBodyZ =
-            (impedance[RIGHT_ARM_R] + impedance[TRUNK_R] + impedance[RIGHT_LEG_R]) / 10.0
+            (impedance[RIGHT_ARM_R] + impedance[TRUNK_R] +
+                (impedance[RIGHT_LEG_R] + impedance[LEFT_LEG_R]) / 2.0) / 10.0
 
         val lib = StandardImpedanceLib(
             gender = user.gender,
@@ -297,9 +323,10 @@ class RMsc01Handler : ScaleDeviceHandler() {
         val fatPct = lib.totalFatPercentage.toFloat()
 
         // StandardImpedanceLib's own doc: outside a ~400-600 ohm-ish range the
-        // formulas go non-physiological (e.g. negative fat%). Our mapping is
-        // a best-fit guess (see parseSegmentalImpedance), so guard against it
-        // producing garbage rather than silently storing a bogus percentage.
+        // formulas go non-physiological (e.g. negative fat%). TRUNK_R is one
+        // of the two fields that isn't an exact CSV match (see
+        // parseSegmentalImpedance), so guard against it producing garbage
+        // rather than silently storing a bogus percentage.
         if (fatPct.isFinite() && fatPct in 1f..75f) {
             measurement[MeasurementType.BODY_FAT] = Percent(fatPct)
             measurement[MeasurementType.WATER] = Percent(lib.totalBodyWaterPercentage.toFloat().coerceIn(0f, 80f))
@@ -314,12 +341,14 @@ class RMsc01Handler : ScaleDeviceHandler() {
         }
 
         // Raw per-segment impedance (8 values, 0.1 ohm units) isn't stored
-        // as its own device measurement columns yet - the R-vs-Xc split for
-        // 2 of the 8 fields is still a best guess (see
-        // parseSegmentalImpedance), so committing ble.rmsc01.impedance.*
-        // keys now risks permanently mislabeled history columns. The
-        // derived wholeBodyZ above only relies on the 3 most confidently
-        // mapped fields (RIGHT_ARM_R/TRUNK_R/RIGHT_LEG_R).
+        // as its own device measurement columns yet - the mapping is now
+        // same-session verified (see parseSegmentalImpedance) but still
+        // only from one device/person, and 2 of the 8 fields aren't exact
+        // matches, so committing ble.rmsc01.impedance.* keys now risks
+        // locking in slightly-off history columns. The derived wholeBodyZ
+        // above uses the 4 most confidently mapped R fields (RIGHT_ARM_R/
+        // TRUNK_R/RIGHT_LEG_R/LEFT_LEG_R); the 4 Xc fields aren't used at
+        // all since StandardImpedanceLib has no reactance input.
 
         publish(measurement)
 
@@ -369,20 +398,43 @@ class RMsc01Handler : ScaleDeviceHandler() {
      * values, in 0.1 Ohm resolution (matches the app's own CSV export,
      * e.g. a stored value of 2070 == "207.0" Ohm).
      *
-     * Index -> segment mapping (see class doc "BODY COMPOSITION ESTIMATE"
-     * for how this was derived - a brute-force best fit against a
-     * different, earlier CSV-exported session of the same person, not an
-     * exact per-sample match):
-     *   [0] Right Leg (R)     [4] Left Arm (Xc) or Right Arm (Xc) - ambiguous
-     *   [1] Left Leg (R)      [5] Right Leg (Xc)
-     *   [2] Right Arm (R)     [6] Left Leg (Xc)
-     *   [3] Trunk (R)         [7] Right Arm (Xc) or Left Arm (Xc) - ambiguous
-     * Not present in these 8 values (device doesn't send them, or they
-     * fold into an ambiguous slot above): Left Arm (R), Trunk (Xc).
+     * Index -> segment mapping (see class doc "CONFIRMED" for how this
+     * was verified - matched against the app's own CSV export for the
+     * SAME weigh-in, in TWO independent samples from one btsnoop capture:
+     * 95.00 kg and 102.5 kg. Raw parsing + CSV reading is independently
+     * reproducible via docs/rmsc01-verification/verify_impedance_mapping.py
+     * and the accompanying capture/CSV in that directory):
+     *   [0] Right Arm (R)  - exact match, both samples
+     *   [1] Left Leg (R)   - exact match, both samples
+     *   [2] Right Leg (R)  - exact match, both samples
+     *   [3] Trunk (R)      - close but not exact: raw is consistently a
+     *                        few ohm LOWER than the CSV value (95kg: raw
+     *                        11.0 vs CSV 12.6 ohm; 102.5kg: raw 14.6 vs
+     *                        CSV 15.3 ohm) - a real, repeatable offset,
+     *                        not sample noise, cause unknown
+     *   [4] Left Arm (Xc)  - exact match, both samples
+     *   [5] Right Arm (Xc) - exact match, both samples
+     *   [6] Left Leg (Xc)  - exact match, both samples
+     *   [7] Right Leg (Xc) - close but not exact, same "consistently
+     *                        lower" pattern as Trunk R (95kg: raw 180.6
+     *                        vs CSV 189.4 ohm; 102.5kg: raw 181.9 vs CSV
+     *                        185.5 ohm)
+     * Not present in these 8 values in either sample (device doesn't
+     * send them - do NOT try to guess them from the 8 values above):
+     *   Left Arm (R), Trunk (Xc)
      *
-     * Indices 0, 2 and 3 (RIGHT_LEG_R, RIGHT_ARM_R, TRUNK_R) matched the
-     * CSV within 0.1-1.3 ohm and are the only ones publishResult actually
-     * uses; the rest are lower-confidence and currently unused.
+     * This corrects an earlier cross-session-only guess that had
+     * RIGHT_ARM_R and RIGHT_LEG_R swapped (indices 0 and 2) - a
+     * different session's CSV row happened to have similar arm/leg R
+     * values, which same-session verification exposed. The 3-field
+     * wholeBodyZ sum in publishResult was unaffected by that swap (same
+     * three raw fields either way), but per-segment labeling was wrong
+     * and is now fixed.
+     *
+     * Confidence caveat: still only one device/person across one
+     * capture file - a third sample (different unit or body type) would
+     * further rule out coincidence, especially for the two "close but
+     * not exact" fields above.
      */
     private fun parseSegmentalImpedance(full: ByteArray): IntArray {
         val block = full.copyOfRange(16, 32)
