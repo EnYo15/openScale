@@ -199,6 +199,7 @@
     <string name="picooc_calibration_reset">Reset calibration for %1$s</string>
     <string name="picooc_calibration_reset_generic">Reset PICOOC calibration</string>
     <string name="measurement_type_bcm">Body cell mass</string>
+    <string name="measurement_type_hydration_shift">Hydration shift</string>
     <string name="measurement_type_from_scale">Added by a scale</string>
     <string name="measurement_type_label_csv_column">CSV column</string>
     <string name="measurement_type_csv_column_taken">This CSV column is already in use.</string>
@@ -221,6 +222,7 @@
     <string name="measurement_type_tdee">TDEE</string>
     <string name="measurement_type_calories">Calories</string>
     <string name="measurement_type_comment">Comment</string>
+    <string name="measurement_type_photo">Photo</string>
     <string name="measurement_type_date">Date</string>
     <string name="measurement_type_time">Time</string>
     <string name="measurement_type_user">User</string>
@@ -234,6 +236,8 @@
     <string name="measurement_type_label_unit">Unit</string>
     <string name="measurement_type_label_goal">Goal</string>
     <string name="goal_target_date_label">Goal target date</string>
+    <string name="goal_start_date_label">Start date</string>
+    <string name="label_optional">%1$s (optional)</string> <!-- %1$s is a field label -->
     <string name="content_desc_select_date">Select date</string>
     <string name="my_goals_label">My Goals</string>
     <string name="user_detail_goals">%d Goals</string>
@@ -244,7 +248,6 @@
     <string name="info_no_targetable_types">No types available for setting goals.</string>
     <string name="placeholder_select_type">Select type</string>
     <string name="measurement_type_label_goal_value_for">Goal value for %1$s</string>
-    <string name="toast_goal_value_cannot_be_empty">Goal value cannot be empty for a new goal.</string>
     <string name="toast_select_measurement_type">Please select a measurement type first.</string>
     <string name="toast_goal_deleted">Goal deleted</string>
     <string name="measurement_type_label_input_type">Input Type</string>
@@ -433,6 +436,12 @@
     <string name="s400_bind_key_description">The Xiaomi S400 scale requires a BLE bind key for decryption. Extract this key from Xiaomi Cloud using the Xiaomi Cloud Tokens Extractor tool.</string>
     <string name="s400_bind_key_error">Bind key must be exactly 32 hex characters</string>
     <string name="bt_s400_missing_bind_key">S400: Bind key not configured. Go to Bluetooth settings to enter your BLE key.</string>
+    <string name="hs2s_device_key_label">Device key</string>
+    <string name="hs2s_device_key_description">The original Wyze Scale (WHSCL1) needs its 32-character device key from the Wyze cloud. iHealth HS2S and HS2S Pro scales need no key.</string>
+    <string name="hs2s_device_key_error">Device key must be exactly 32 hex characters</string>
+    <string name="bt_hs2s_missing_device_key">Wyze Scale: device key not configured. Go to Bluetooth settings to enter it.</string>
+    <string name="bt_hs2s_wrong_device_key">Scale authentication failed: the device key doesn\'t match this scale.</string>
+    <string name="bt_hs2s_auth_failed">The scale rejected authentication.</string>
 
     <!-- Huawei Hagrid Scale Configuration -->
     <string name="huawei_hagrid_secrets_title">Huawei Hagrid WSP secrets</string>
@@ -471,25 +480,6 @@
     <string name="go_to_project_website_button">Go to Project Website</string>
 
     <!-- LegacyScaleAdapter (Bluetooth Driver) -->
-    <string name="legacy_adapter_event_initializing">Initialization process...</string>
-    <string name="legacy_adapter_event_connection_lost">Connection lost</string>
-    <string name="legacy_adapter_event_connection_disconnected">Connection disconnected</string>
-    <string name="legacy_adapter_event_device_not_found">Device not found. %s</string>
-    <string name="legacy_adapter_event_unexpected_error">Unexpected error: %s</string>
-    <string name="legacy_adapter_event_unexpected_data">Unexpected data type received: %s</string>
-    <string name="legacy_adapter_event_scale_message_fallback">Message from scale (ID: %1$d, Value: %2$s)</string>
-    <string name="legacy_adapter_event_user_selection_required">User selection required</string>
-    <string name="legacy_adapter_event_user_details">User #%1$d (Age: %2$d, Height: %3$d)</string>
-    <string name="legacy_adapter_event_user_consent_required">Consent for user %1$d (Index %2$d) required.</string>
-    <string name="legacy_adapter_event_unknown_status">Unknown status or message from driver: %s</string>
-    <string name="legacy_adapter_connect_busy">Adapter is already busy with another device (%s).</string>
-    <string name="legacy_adapter_connect_exception">Error starting connection process to %1$s: %2$s</string>
-    <string name="legacy_adapter_request_measurement_not_connected">Not connected for measurement request.</string>
-    <string name="legacy_adapter_request_measurement_auto">Measurement should start automatically (Legacy driver).</string>
-    <string name="legacy_adapter_event_missing_user_data">Error: Missing user data for selection.</string>
-    <string name="legacy_adapter_event_invalid_consent_data">Error: Invalid data received for consent.</string>
-    <string name="legacy_adapter_event_missing_consent_data">Error: Missing data required for consent.</string>
-    <string name="legacy_adapter_event_invalid_interaction_payload">Error: Invalid data payload received for user interaction.</string>
 
     <!-- Charts (LineChart) -->
     <string name="content_description_time_range_icon">Time range icon</string>
@@ -928,6 +918,8 @@
     <string name="bt_error_omron_session_failed">The scale refused to start a data transfer.</string>
     <string name="bt_error_omron_read_failed">Failed to read stored measurements from the scale.</string>
     <string name="bt_error_omron_timeout">The scale stopped responding; the transfer was cancelled.</string>
+    <string name="bt_error_mi_scale_service_missing">This device does not expose a supported Mi Scale service.</string>
+    <string name="bt_warn_mi_scale_variant_downgraded">This scale is advertised as a v2 model, but it only reports weight. Body composition is not available on this device.</string>
 
     <!-- Warnings -->
     <string name="bt_warn_low_battery">Scale battery is low (%1$d%%).</string>
@@ -939,6 +931,48 @@
     <string name="bt_warn_write_failed">Write to %1$s failed.</string>
     <string name="bt_warn_notify_state_failed">Changing notify state for %1$s failed.</string>
     <string name="bt_warn_consent_wrong_retry">Consent code was not accepted. Please check and try again.</string>
+    <string name="bt_warn_qardio_users_full">The QardioBase has no free user slots. Reset the scale in the device settings to remove all users, then connect again.</string>
+    <string name="bt_info_qardio_updating">Updating the scale…</string>
+    <string name="bt_info_qardio_updated">Scale updated.</string>
+    <string name="bt_warn_qardio_other_user">Weigh-in of %1$s not saved: the scale assigned it to \"%2$s\". If that was you, step off and press the middle of the scale until the pointer is on your name.</string>
+    <string name="bt_info_qardio_guest">The scale did not recognise you. Step off and press the middle of the scale until the pointer is on your name.</string>
+    <string name="bt_warn_qardio_profile_timeout">The scale stopped answering while your profile was being saved. Connect again to retry.</string>
+    <string name="bt_warn_qardio_config_timeout">The scale did not enter its settings mode, so your profile was not sent. Step off the scale and connect again to retry.</string>
+    <string name="bt_warn_qardio_reset_timeout">The scale did not confirm the reset. It will be tried again on the next connection.</string>
+    <string name="bt_warn_qardio_guest_not_saved">Weigh-in of %1$s not saved: the scale did not recognise you. Next time, step off and press the middle of the scale until the pointer is on your name.</string>
+    <string name="qardio_section_info">Scale</string>
+    <string name="qardio_info_none">Connect once to read the scale\'s details.</string>
+    <string name="qardio_info_model">Model</string>
+    <string name="qardio_info_firmware">Firmware</string>
+    <string name="qardio_info_software">Software</string>
+    <string name="qardio_info_battery_value">%1$d%%</string>
+    <string name="qardio_info_profiles">Profiles</string>
+    <string name="qardio_info_profile_other">other (not from this phone)</string>
+    <string name="qardio_section_scale">Scale settings</string>
+    <string name="qardio_section_phone">This phone</string>
+    <string name="qardio_section_maintenance">Maintenance</string>
+    <string name="qardio_action_resend">Resend</string>
+    <string name="qardio_action_reset">Reset</string>
+    <string name="qardio_config_resend_pending">Profiles will be sent on the next connection.</string>
+    <string name="qardio_config_impedance">Body composition</string>
+    <string name="qardio_config_impedance_desc">Measures fat, water, muscle and bone with a small current. Turn off for anyone with a pacemaker or other implant, or during pregnancy.</string>
+    <string name="qardio_config_haptic">Vibration</string>
+    <string name="qardio_config_haptic_desc">The scale vibrates when it turns on, when a measurement is done and when its settings change.</string>
+    <string name="qardio_config_scale_wide_pending">Change pending: sent on the next connection.</string>
+    <string name="qardio_config_save_guest">Save guest weigh-ins</string>
+    <string name="qardio_config_save_guest_desc">Saves weigh-ins the scale does not recognise to the active user. Use only if nobody else uses the scale.</string>
+    <string name="bt_info_qardio_resetting">Resetting the scale and removing all users…</string>
+    <string name="qardio_config_description">openScale keeps the active user\'s profile up to date on the scale. The scale shows names in lowercase, up to 6 letters or digits.</string>
+    <string name="qardio_config_select_on_connect">Select my profile when connecting</string>
+    <string name="qardio_config_select_on_connect_desc">Tells the scale the next weigh-in is the active openScale user\'s, as the official app did. The scale can still recognise someone else.</string>
+    <string name="qardio_config_resend_profiles">Resend profiles</string>
+    <string name="qardio_config_reset">Reset scale</string>
+    <string name="qardio_config_reset_desc">On the next connection, removes all users and the Wi-Fi network and restores the scale\'s defaults. The connection after that adds your profile again.</string>
+    <string name="qardio_config_reset_legacy">Legacy reset (experimental)</string>
+    <string name="qardio_config_reset_legacy_desc">The Qardio app\'s reset for firmware older than 1.8. Try it only if the normal reset does nothing.</string>
+    <string name="qardio_config_resend_profiles_desc">Sends the profile of each openScale user on this phone again on their next connection.</string>
+    <string name="bt_info_qardio_reset_done">Scale reset. Your profile is added again the next time the scale connects.</string>
+    <string name="qardio_config_reset_pending">Pending: the scale will be reset the next time this phone connects.</string>
 
     <!-- Errors -->
     <string name="bt_error_ucp_not_authorized">Consent code not accepted. Please check and try again.</string>
@@ -980,4 +1014,46 @@
     <string name="bt_sbf72_choice_slot_other_user">P%1$d: Used by %2$s (Take over?)</string>
     <string name="bt_sbf72_choice_slot_occupied_unmapped">P%1$d: Occupied (Not linked)</string>
     <string name="bt_sbf72_choice_slot_create_new">P%1$d: Create \'%2$s\' here</string>
+
+    <!-- Progress since the start point recorded on a goal -->
+    <string name="content_description_goal_progress">Goal progress: %1$d percent</string>
+    <string name="progress_goal_reached">Goal reached</string>
+    <string name="progress_held_for">for %1$s</string> <!-- how long the goal has been held; follows "2.13 kg below goal"; %1$s is a duration -->
+    <string name="progress_remaining_to_go">%1$s to go</string> <!-- distance still missing to the goal -->
+    <string name="progress_time_left">%1$s to %2$s</string> <!-- %1$s is a day count, %2$s the target date without the year -->
+    <string name="progress_since_date">Since %1$s</string> <!-- the goal's start date -->
+    <string name="progress_until_date">Until %1$s</string> <!-- the goal's target date -->
+    <string name="progress_elapsed_in">In %1$s</string> <!-- time the change took, counted from the start point; %1$s is a duration -->
+    <string name="progress_below_goal">%1$s below goal</string> <!-- overshot a goal downwards -->
+    <string name="progress_above_goal">%1$s above goal</string> <!-- overshot a goal upwards -->
+
+    <!-- Measurement comparison -->
+    <string name="route_title_measurement_comparison">Comparison</string>
+    <string name="desc_compare_selected">Compare the two selected measurements</string>
+    <string name="comparison_select_two">Select exactly two measurements to compare them.</string>
+    <string name="comparison_days_apart">%1$d days apart</string>
+    <string name="comparison_same_day">Same day</string>
+    <string name="comparison_no_common_metrics">These two measurements have no metric in common.</string>
+    <string name="comparison_only_in_one">Only in one of the two measurements</string>
+    <string name="comparison_mode_absolute">Absolute</string>
+    <string name="comparison_mode_percent">Percent</string>
+    <string name="comparison_mode_per_week">Per week</string>
+    <string name="comparison_column_delta">Δ</string>
+    <string name="comparison_column_delta_percent">Δ %</string>
+    <string name="comparison_column_delta_per_week">Δ / week</string>
+
+    <!-- Measurement photos -->
+    <string name="image_take_photo">Take photo</string>
+    <string name="image_choose_from_gallery">Choose from gallery</string>
+    <string name="image_remove_photo">Remove photo</string>
+    <string name="content_desc_photo">Photo: %1$s</string>
+    <string name="content_desc_close_photo">Close photo</string>
+    <string name="content_desc_export_photo">Export photo</string>
+    <string name="success_photo_exported">Photo exported.</string>
+    <string name="error_saving_image">The photo could not be saved.</string>
+    <string name="error_exporting_image">The photo could not be exported.</string>
+    <string name="dialog_title_export_photos">This CSV export contains photos</string>
+    <string name="dialog_message_export_photos">Export only the CSV, or a ZIP file with the CSV and all photos? The ZIP can be imported again, photos included.</string>
+    <string name="action_export_csv_only">CSV only</string>
+    <string name="action_export_zip_with_photos">ZIP with photos</string>
 </resources>

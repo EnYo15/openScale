@@ -29,12 +29,14 @@ android {
         applicationId = "com.health.openscale"
         minSdk = 31
         targetSdk = 37
-        versionCode = 77
-        versionName = "3.1.3"
+        versionCode = 78
+        versionName = "3.1.4"
 
         manifestPlaceholders["appName"] = "openScale"
         manifestPlaceholders["appIcon"] = "@mipmap/ic_launcher"
         manifestPlaceholders["appRoundIcon"] = "@mipmap/ic_launcher_round"
+
+        testInstrumentationRunner = "com.health.openscale.ScreenshotTestRunner"
     }
 
     signingConfigs {
@@ -143,6 +145,12 @@ android {
         buildConfig = true
     }
 
+    lint {
+        // Translations come from Weblate and always lag behind the English strings, so a
+        // missing or stale one must not fail the build.
+        warning += setOf("MissingTranslation", "ExtraTranslation")
+    }
+
     testOptions {
         // JVM unit tests touch android.util.Log (via LogManager); return defaults
         // instead of throwing "not mocked" so pure-logic tests can run on the JVM.
@@ -191,6 +199,12 @@ androidComponents {
 }
 
 
+// androidx.test 1.7 wants a newer concurrent-futures than the app ships; AGP forces the app's
+// version onto the test APK, and the classes come from the app APK at runtime anyway.
+configurations.matching { it.name.contains("AndroidTest") }.configureEach {
+    exclude(group = "androidx.concurrent")
+}
+
 dependencies {
 
     implementation(libs.androidx.core.ktx)
@@ -202,6 +216,8 @@ dependencies {
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
+    implementation(libs.androidx.material3.adaptive)
+    implementation(libs.androidx.material3.adaptive.layout)
     implementation(libs.androidx.constraintlayout.compose)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.worker)
@@ -258,6 +274,15 @@ dependencies {
     testImplementation(libs.androidx.room.testing)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.androidx.work.testing)
+
+    // Store screenshots (./gradlew connectedDebugAndroidTest)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.ui.test.junit4)
+    androidTestImplementation(libs.androidx.test.runner)
+    // Compose UI test brings 3.5.0, which fails on Android 17 (InputManager.getInstance removed)
+    androidTestImplementation(libs.androidx.test.espresso.core)
+    androidTestImplementation(libs.hilt.android.testing)
+    kspAndroidTest(libs.hilt.compiler)
 }
 
 fun safeExec(vararg cmd: String): String = try {
