@@ -19,7 +19,7 @@ package com.health.openscale.core.bluetooth.scales
 
 import com.health.openscale.core.bluetooth.data.ScaleMeasurement
 import com.health.openscale.core.bluetooth.data.ScaleUser
-import com.health.openscale.core.bluetooth.libs.StandardImpedanceLib
+import com.health.openscale.core.bluetooth.libs.RenphoBodyComposition
 import com.health.openscale.core.data.MeasurementType
 import com.health.openscale.core.data.Kcal
 import com.health.openscale.core.data.Kg
@@ -116,35 +116,61 @@ import java.util.UUID
  *     estimateLeftArmR falls back to Right Arm alone if the estimate
  *     looks implausible rather than trusting it unconditionally.
  *
- * BODY COMPOSITION ESTIMATE (added without Renpho's own formula, which
- * would require decompiling the official app - not done here):
- *   publishResult derives a single "whole-body-equivalent" impedance
- *   (avg(RIGHT_ARM_R, estimated Left Arm R) + TRUNK_R +
- *   avg(RIGHT_LEG_R, LEFT_LEG_R), i.e. both arms averaged + trunk + both
- *   legs averaged - see estimateLeftArmR for how the never-sent Left Arm
- *   20kHz value is approximated from a 100kHz reading) and feeds it into
- *   openScale's own StandardImpedanceLib (Sun et al. / Janssen et al.
- *   formulas - see that class's doc and DrTrustSSW532Handler for the
- *   same pattern on a sibling 0xFFB0 device). That lib is a single-
- *   frequency model with no phase-angle formulas, so the 4 100kHz fields
- *   (RIGHT_ARM_R_HF/LEFT_ARM_R_HF/RIGHT_LEG_R_HF/LEFT_LEG_R_HF) never go
- *   into it directly - 3 of them only feed estimateLeftArmR's ratio, and
- *   LEFT_ARM_R_HF only ever appears as that estimate's input, converted
- *   to a 20kHz-equivalent value before use. A phase-angle metric
- *   (atan(Xc/R)) was tried first, built on the wrong assumption that
- *   these were reactance rather than a second frequency's resistance -
- *   reverted after it produced a physiologically-impossible ~35-41
- *   degrees per segment against real data, which is what led to
- *   identifying them as the 100kHz DF-BIA channel instead (see CONFIRMED
- *   above).
- *   Sanity-checked against the CSV cross-session comparison used before
- *   the same-session verification (see CONFIRMED above): ~435 ohm
- *   derived vs. Renpho's reported 21.1% body fat / 57.9% water / 45.5%
- *   skeletal muscle produced 25.2% / 54.3% / 38.6% respectively - same
- *   ballpark and physiologically plausible, but NOT a match. This is
- *   expected and fine for trend tracking, but do not expect these
- *   numbers to agree with the Renpho app's own values - they use
- *   proprietary coefficients we don't have.
+ * BODY COMPOSITION ESTIMATE - one model, all via RenphoBodyComposition:
+ *
+ *   Fat % / Water % / Muscle % / Bone / Protein % / BMR / LBM: all via
+ *   RenphoBodyComposition (android_app/.../libs/RenphoBodyComposition.kt), an
+ *   MIT-licensed, independently reverse-engineered approximation of Renpho's own
+ *   algorithm (from a DIFFERENT Renpho scale's protocol - github.com/ronnnnnnnnnnnnn/
+ *   renpho-escs20m - pulled into openScale upstream for that device, not written by
+ *   us; see that object's doc and RenphoES26BBHandler for the same pattern on a
+ *   sibling Renpho device). Fat% takes TRUNK_R directly as its "resistance" input;
+ *   water/muscle/bone/protein/BMR are themselves the vendor's own linear functions
+ *   OF fat% (and bone, for BMR) - not of impedance at all, so LBM here is just
+ *   weightKg * (1 - fat%/100), not a separate formula.
+ *
+ *   Fat%/water% tested (2026-11-04) against all 3 known same-session samples
+ *   (95.00/102.52/103.70kg, see CONFIRMED above): predicted fat% within 0.1-0.4
+ *   points of the real Renpho app value (21.1/26.1/26.8%), water% within ~0.5-1.0
+ *   points - a much closer match than openScale's own StandardImpedanceLib (Sun et
+ *   al. / Janssen et al. formulas) ever got for these two.
+ *
+ *   Muscle%/bone were on StandardImpedanceLib until 2026-12-17: that same 3-sample
+ *   check had favored it for muscle/bone specifically (its ~-7.4 points / ~-1.0kg
+ *   off vs. RenphoBodyComposition's own fat%-derived formulas' ~+5 points / ~-1.3kg,
+ *   on only 3 samples). A far larger 35-day real-world comparison against the
+ *   official app (see vergleichsdaten/) then found StandardImpedanceLib's muscle%
+ *   consistently ~-7.8 points off and bone ~-1.0kg off - switched everything to
+ *   RenphoBodyComposition for one consistent, vendor-faithful chain instead of
+ *   mixing two different formula families. The whole-body-equivalent impedance
+ *   (avg(RIGHT_ARM_R, estimated Left Arm R) + TRUNK_R + avg(RIGHT_LEG_R, LEFT_LEG_R),
+ *   see estimateLeftArmR) is still computed and stored as IMPEDANCE for reference/
+ *   trend tracking, but no longer feeds MUSCLE/BONE/BMR/LBM.
+ *
+ *   Calibration offsets (2026-12-17): the official Renpho/MorphoScan app's own CSV
+ *   export turned out to contain the exact per-segment resistance it used for every
+ *   historical measurement (the "Bioelectrical impedance" columns, format
+ *   "20kHz/100kHz" ohms - see vergleichsdaten/), letting water/muscle/bone/protein%
+ *   be checked against 587 real measurements (Dec 2024-2026, ~20kg of weight change)
+ *   instead of 3. Feeding each formula the REAL official fat% (isolating its own
+ *   error from bodyFatPercent's) found a near-perfectly constant bias: water%
+ *   +0.84 (stdev 0.064), muscle% -5.17 (stdev 0.379), bone -1.30kg (stdev 0.031),
+ *   protein% +2.14 (stdev 0.129) - predicted minus real, so the correction below is
+ *   the negation. BMR (fed bone mass BEFORE that correction, see
+ *   BONE_CALIBRATION_OFFSET) was already near-perfect (-0.71 kcal mean) and wasn't
+ *   touched; fat% itself wasn't either - its own error grew with distance from the
+ *   ~95-105kg range the formula was fit on (1.21 stdev over the full history vs.
+ *   0.35 in the current weight range alone), so no single constant fits it.
+ *
+ *   The 4 100kHz fields (RIGHT_ARM_R_HF/LEFT_ARM_R_HF/RIGHT_LEG_R_HF/LEFT_LEG_R_HF)
+ *   aren't used by RenphoBodyComposition either - 3 of them only feed
+ *   estimateLeftArmR's ratio, and LEFT_ARM_R_HF only ever appears as that
+ *   estimate's input, converted to a 20kHz-equivalent value before use. A
+ *   phase-angle metric (atan(Xc/R)) was tried first, built on the wrong assumption
+ *   that these were reactance rather than a second frequency's resistance -
+ *   reverted after it produced a physiologically-impossible ~35-41 degrees per
+ *   segment against real data, which is what led to identifying them as the
+ *   100kHz DF-BIA channel instead (see CONFIRMED above).
  * ---------------------------------------------------------------------
  */
 class RMsc01Handler : ScaleDeviceHandler() {
@@ -185,6 +211,26 @@ class RMsc01Handler : ScaleDeviceHandler() {
         private const val RIGHT_ARM_R_HF = 5
         private const val LEFT_LEG_R_HF = 6
         private const val RIGHT_LEG_R_HF = 7
+
+        // Calibration offsets for RenphoBodyComposition's water%/muscle%/bone/
+        // protein% formulas. Found by feeding those formulas the REAL official
+        // fat% (isolating their own error from bodyFatPercent's) across 587 real
+        // measurements from the official Renpho/MorphoScan app's own CSV export
+        // (2026-12-17, see class doc "BODY COMPOSITION ESTIMATE" and
+        // vergleichsdaten/ - height 180cm/age 31 assumed, Trunk-Bioelectrical
+        // impedance column as ground-truth resistance). Each is the mean
+        // (predicted - real) difference, which was a near-constant bias
+        // (stdev 0.03-0.38 across 2 years and ~20kg of weight change, NOT a
+        // per-measurement fit) - so a fixed additive correction, not a formula
+        // change. Fat% itself and BMR were NOT corrected: fat%'s own error grew
+        // with distance from the ~95-105kg calibration range (stdev 1.21 over
+        // the full history vs. 0.35 in the current weight range alone, so no
+        // single constant fits it well), and BMR (fed the UNCORRECTED bone mass
+        // below) was already near-perfect (mean -0.71 kcal, see class doc).
+        private const val WATER_CALIBRATION_OFFSET = 0.84f
+        private const val MUSCLE_CALIBRATION_OFFSET = -5.17f
+        private const val BONE_CALIBRATION_OFFSET = 1.30f
+        private const val PROTEIN_CALIBRATION_OFFSET = -2.14f
 
         // Handshake bytes replayed verbatim from the captured session.
         // See class doc: unverified whether these generalize to other units.
@@ -376,31 +422,62 @@ class RMsc01Handler : ScaleDeviceHandler() {
             (armR + impedance[TRUNK_R] +
                 (impedance[RIGHT_LEG_R] + impedance[LEFT_LEG_R]) / 2.0) / 10.0
 
-        val lib = StandardImpedanceLib(
-            gender = user.gender,
-            age = user.age,
-            weightKg = weightKg.toDouble(),
-            heightM = user.bodyHeight / 100.0,
-            impedance = wholeBodyZ
-        )
-        val fatPct = lib.totalFatPercentage.toFloat()
+        val isMale = user.gender.isMale()
 
-        // StandardImpedanceLib's own doc: outside a ~400-600 ohm-ish range the
-        // formulas go non-physiological (e.g. negative fat%). TRUNK_R is one
-        // of the two fields that isn't an exact CSV match (see
-        // parseSegmentalImpedance), so guard against it producing garbage
-        // rather than silently storing a bogus percentage.
-        if (fatPct.isFinite() && fatPct in 1f..75f) {
+        // Body fat % / water % / muscle % / bone / protein / BMR / LBM: ALL via
+        // RenphoBodyComposition now (MIT-licensed, reverse-engineered from a
+        // *different* Renpho scale's protocol - see that object's doc), not
+        // StandardImpedanceLib/wholeBodyZ. Fat% takes TRUNK_R directly as its
+        // "resistance" input; water/muscle/bone/protein/BMR are themselves the
+        // vendor's own linear functions OF fat% (see RenphoES26BBHandler for the
+        // same pattern on a sibling Renpho device) - not of impedance at all, so
+        // once fat% is right the rest follows the same chain the official app
+        // uses. A 3-sample ground-truth check (2026-11-04) had favored
+        // StandardImpedanceLib for muscle/bone (~-7.4 points / ~-1.0kg off vs.
+        // RenphoBodyComposition's ~+5 points / ~-1.3kg), but a far larger 35-day
+        // real-world comparison against the official app (2026-12-17, see
+        // vergleichsdaten/) found StandardImpedanceLib's muscle% consistently
+        // ~-7.8 points off and bone ~-1.0kg off - switched to RenphoBodyComposition
+        // throughout for a single consistent, vendor-faithful derivation chain.
+        // Guard against a corrupt/zero TRUNK_R (division in bodyFatPercent)
+        // rather than crash or publish garbage.
+        if (impedance[TRUNK_R] > 0) {
+            val fatPct = RenphoBodyComposition.bodyFatPercent(
+                weightKg = weightKg,
+                heightM = (user.bodyHeight / 100.0).toFloat(),
+                age = user.age,
+                isMale = isMale,
+                resistance = impedance[TRUNK_R]
+            )
+            val waterPct = (RenphoBodyComposition.waterPercent(fatPct, isMale) + WATER_CALIBRATION_OFFSET)
+                .coerceIn(20f, 80f)
+            val musclePct = (RenphoBodyComposition.skeletalMusclePercent(fatPct, isMale) + MUSCLE_CALIBRATION_OFFSET)
+                .coerceIn(0f, 99f)
+            // BMR is derived from the UNCALIBRATED bone mass (see
+            // BONE_CALIBRATION_OFFSET's doc) - the published BONE value below adds
+            // the offset separately, after BMR has already used the raw figure.
+            val rawBoneKg = RenphoBodyComposition.boneMass(weightKg, fatPct, isMale)
+            val boneKg = (rawBoneKg + BONE_CALIBRATION_OFFSET).coerceIn(0f, 10f)
+            val proteinPct = (RenphoBodyComposition.proteinPercent(fatPct, isMale) + PROTEIN_CALIBRATION_OFFSET)
+                .coerceIn(0f, 100f)
+            val bmr = RenphoBodyComposition.basalMetabolicRate(rawBoneKg, isMale)
+            val lbmKg = weightKg * (1f - fatPct / 100f)
+
             measurement[MeasurementType.BODY_FAT] = Percent(fatPct)
-            measurement[MeasurementType.WATER] = Percent(lib.totalBodyWaterPercentage.toFloat().coerceIn(0f, 80f))
-            measurement[MeasurementType.MUSCLE] = Percent(lib.skeletalMusclePercentage.toFloat().coerceIn(0f, 99f))
-            measurement[MeasurementType.BONE] = Kg(lib.boneMassKg.toFloat().coerceIn(0f, 10f))
-            measurement[MeasurementType.BMR] = Kcal(lib.basalMetabolicRate.toFloat().coerceIn(0f, 5000f))
-            measurement[MeasurementType.LBM] = Kg(lib.fatFreeMassKg.toFloat().coerceIn(0f, 150f))
+            measurement[MeasurementType.WATER] = Percent(waterPct)
+            measurement[MeasurementType.MUSCLE] = Percent(musclePct)
+            measurement[MeasurementType.BONE] = Kg(boneKg)
+            measurement[MeasurementType.PROTEIN] = Percent(proteinPct)
+            measurement[MeasurementType.BMR] = Kcal(bmr.toFloat())
+            measurement[MeasurementType.LBM] = Kg(lbmKg)
             measurement[MeasurementType.IMPEDANCE] = Ohm(wholeBodyZ.toFloat())
-            logI("R-MSC01 body comp: wholeBodyZ=${wholeBodyZ}ohm fat=${fatPct}% water=${lib.totalBodyWaterPercentage}% muscle=${lib.skeletalMusclePercentage}%")
+            logI(
+                "R-MSC01 body comp (RenphoBodyComposition, TRUNK_R=${impedance[TRUNK_R]}): " +
+                    "fat=$fatPct% water=$waterPct% muscle=$musclePct% bone=${boneKg}kg " +
+                    "protein=$proteinPct% bmr=${bmr}kcal lbm=${lbmKg}kg"
+            )
         } else {
-            logW("R-MSC01: derived wholeBodyZ=${wholeBodyZ}ohm produced implausible fat%=$fatPct, publishing weight only.")
+            logW("R-MSC01: TRUNK_R=${impedance[TRUNK_R]} is not positive, skipping body composition.")
         }
 
         // Raw per-segment impedance (8 values, 0.1 ohm units) isn't stored
