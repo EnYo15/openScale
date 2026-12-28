@@ -24,10 +24,13 @@ import com.github.doyaaaaaken.kotlincsv.dsl.csvReader
 import com.github.doyaaaaaken.kotlincsv.dsl.csvWriter
 import com.health.openscale.core.data.InputFieldType
 import com.health.openscale.core.data.Measurement
+import com.health.openscale.core.data.MeasurementSource
 import com.health.openscale.core.data.MeasurementType
 import com.health.openscale.core.data.MeasurementValue
+import com.health.openscale.core.data.UnitType
 import com.health.openscale.core.database.DatabaseRepository
 import com.health.openscale.core.model.MeasurementWithValues
+import com.health.openscale.core.utils.ConverterUtils
 import com.health.openscale.core.utils.LogManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -77,10 +80,33 @@ data class ImportReport(
 class ImportExportUseCases @Inject constructor(
     @param:ApplicationContext private val appContext: Context,
     private val repository: DatabaseRepository,
-    private val sync: SyncUseCases
+    private val sync: SyncUseCases,
+    private val evaluation: MeasurementEvaluationUseCases,
 ) {
 
     private val TAG = "ImportExportUseCase"
+
+    /** Imported values are kept as exported; implausible ones are only logged. */
+    private fun warnImplausible(
+        measurement: Measurement,
+        values: List<MeasurementValue>,
+        types: Collection<MeasurementType>,
+        rowIndex: Int,
+    ) {
+        val typesById = types.associateBy { it.id }
+        val weightKg = values.firstNotNullOfOrNull { v ->
+            val type = typesById[v.typeId]?.takeIf { it.key == MeasurementType.WEIGHT } ?: return@firstNotNullOfOrNull null
+            v.floatValue?.let { ConverterUtils.convertFloatValueUnit(it, type.unit, UnitType.KG) }
+        }
+        values.forEach { v ->
+            val type = typesById[v.typeId] ?: return@forEach
+            val number = v.floatValue ?: v.intValue?.toFloat() ?: return@forEach
+            if (!evaluation.isPlausible(type, number, measurement.source, weightKg)) {
+                LogManager.w(TAG, "Line ${rowIndex + 1}: ${type.identity} = $number ${type.unit.displayName} is outside the plausible range " +
+                    "${evaluation.plausibleRangeFor(type, measurement.source, weightKg)}; imported anyway.")
+            }
+        }
+    }
 
     // Only ISO 8601 is accepted on import; spreadsheets tend to rewrite these columns
     // in the device locale (e.g. "8:30:00 AM"), so name the expected format in the log.
@@ -133,6 +159,7 @@ class ImportExportUseCases @Inject constructor(
             it.key != MeasurementType.DATE &&
             it.key != MeasurementType.TIME &&
             it.key != MeasurementType.USER &&
+            it.key != MeasurementType.SOURCE &&
             (includePhotos || it.inputType != InputFieldType.IMAGE)
         }
 
@@ -144,10 +171,12 @@ class ImportExportUseCases @Inject constructor(
 
         val dateColumnKey = MeasurementType.identityColumnKey(MeasurementType.DATE.identity)
         val timeColumnKey = MeasurementType.identityColumnKey(MeasurementType.TIME.identity)
+        val sourceColumnKey = MeasurementType.identityColumnKey(MeasurementType.SOURCE.identity)
 
         val allCsvColumnKeys = buildList {
             add(dateColumnKey)
             add(timeColumnKey)
+            add(sourceColumnKey)
             addAll(valueColumnKeys.sorted())
         }
 
@@ -170,7 +199,8 @@ class ImportExportUseCases @Inject constructor(
             val zdt = Instant.ofEpochMilli(mwv.measurement.timestamp).atZone(ZoneId.systemDefault())
             val row = mutableMapOf<String, String?>(
                 dateColumnKey to dateFormatter.format(zdt),
-                timeColumnKey to timeFormatter.format(zdt)
+                timeColumnKey to timeFormatter.format(zdt),
+                sourceColumnKey to mwv.measurement.source.encode(),
             )
 
             mwv.values.forEach { mwvSingle ->
@@ -192,7 +222,7 @@ class ImportExportUseCases @Inject constructor(
                         InputFieldType.TIME  -> value.dateValue?.let {
                             timeFormatter.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()))
                         }
-                        InputFieldType.USER -> null
+                        InputFieldType.USER, InputFieldType.SOURCE -> null
                         InputFieldType.IMAGE -> MeasurementCrudUseCases.imageFile(appContext, value.textValue)
                             ?.takeIf { it.isFile }
                             ?.let { file ->
@@ -255,7 +285,7 @@ class ImportExportUseCases @Inject constructor(
         else name?.takeIf { it.isNotBlank() } ?: "CUSTOM"
 
     private fun uniqueColumnKeysByTypeId(types: List<MeasurementType>): Map<Int, String> {
-        val used = mutableSetOf<String>()
+        val used = mutableSetOf(MeasurementType.identityColumnKey(MeasurementType.SOURCE.identity))
         val result = LinkedHashMap<Int, String>()
         types.forEach { type ->
             val base = type.csvColumnKey()
@@ -286,6 +316,7 @@ class ImportExportUseCases @Inject constructor(
 
         val dateColumnKey = MeasurementType.identityColumnKey(MeasurementType.DATE.identity)
         val timeColumnKey = MeasurementType.identityColumnKey(MeasurementType.TIME.identity)
+        val sourceColumnKey = MeasurementType.identityColumnKey(MeasurementType.SOURCE.identity)
         val dateTimeColumnKey = "dateTime"
         val dateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
@@ -318,6 +349,7 @@ class ImportExportUseCases @Inject constructor(
                 var dateIdx = -1
                 var timeIdx = -1
                 var dateTimeIdx = -1
+                var sourceIdx = -1
                 val valueColumnMap = mutableMapOf<Int, MeasurementType>()
 
                 readAllAsSequence().forEachIndexed { rowIndex, row ->
@@ -326,13 +358,14 @@ class ImportExportUseCases @Inject constructor(
                         dateIdx = row.indexOfFirst { it.equals(dateColumnKey, ignoreCase = true) }
                         timeIdx = row.indexOfFirst { it.equals(timeColumnKey, ignoreCase = true) }
                         dateTimeIdx = row.indexOfFirst { it.equals(dateTimeColumnKey, ignoreCase = true) }
+                        sourceIdx = row.indexOfFirst { it.equals(sourceColumnKey, ignoreCase = true) }
 
                         if (dateIdx == -1 && dateTimeIdx == -1) {
                             throw IOException("CSV header is missing mandatory date column ($dateColumnKey or $dateTimeColumnKey)")
                         }
 
                         row.forEachIndexed { colIdx, colName ->
-                            if (colIdx == dateIdx || colIdx == timeIdx || colIdx == dateTimeIdx) return@forEachIndexed
+                            if (colIdx == dateIdx || colIdx == timeIdx || colIdx == dateTimeIdx || colIdx == sourceIdx) return@forEachIndexed
 
                             // 1) the identity-derived column key — the same derivation the
                             //    exporter uses. List order (displayOrder, predefined first)
@@ -433,7 +466,11 @@ class ImportExportUseCases @Inject constructor(
 
                     val ts = LocalDateTime.of(parsedDate, parsedTime)
                         .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-                    val measurement = Measurement(userId = userId, timestamp = ts)
+                    val measurement = Measurement(
+                        userId = userId,
+                        timestamp = ts,
+                        source = row.getOrNull(sourceIdx)?.takeIf { it.isNotBlank() }?.let(MeasurementSource::parse) ?: MeasurementSource.Csv,
+                    )
                     val values = mutableListOf<MeasurementValue>()
 
                     valueColumnMap.forEach { (colIdx, type) ->
@@ -491,6 +528,7 @@ class ImportExportUseCases @Inject constructor(
                         }
                     }
 
+                    warnImplausible(measurement, values, valueColumnMap.values, rowIndex)
                     if (values.isNotEmpty()) {
                         toInsert.add(measurement to values)
                     }

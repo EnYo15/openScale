@@ -188,6 +188,24 @@ class RMsc01Handler : ScaleDeviceHandler() {
     companion object {
         private const val TAG = "RMsc01Handler"
 
+        private val SUPPORT = DeviceSupport(
+            // Stored with saved scales and measurements - never rename.
+            id = "renpho.r-msc01",
+            displayName = "RENPHO MorphoScan R-MSC01",
+            capabilities = setOf(
+                DeviceCapability.LIVE_WEIGHT_STREAM,
+                DeviceCapability.BODY_COMPOSITION
+            ),
+            implemented = setOf(
+                DeviceCapability.LIVE_WEIGHT_STREAM,
+                // Body composition is estimated via RenphoBodyComposition
+                // (see publishResult) - an approximation of Renpho's own
+                // numbers, see class doc.
+                DeviceCapability.BODY_COMPOSITION
+            ),
+            linkMode = LinkMode.CONNECT_GATT
+        )
+
         // Indices into parseSegmentalImpedance's result - see that function's
         // doc for the full mapping, confidence notes and how it was
         // verified (two same-session CSV comparisons). RIGHT_ARM_R/
@@ -273,6 +291,8 @@ class RMsc01Handler : ScaleDeviceHandler() {
     // requestDisconnect() in publishResult() right after the first publish.
     private var lastPublishedMsgId: Int = -1
 
+    override val models = listOf(SUPPORT)
+
     override fun supportFor(device: ScannedDeviceInfo): DeviceSupport? {
         val name = device.name.uppercase()
 
@@ -281,22 +301,7 @@ class RMsc01Handler : ScaleDeviceHandler() {
         // same product family, but that is unverified - remove the
         // startsWith("R-MSC0") fallback if it causes false positives.
         if (name == "R-MSC01" || name.startsWith("R-MSC0")) {
-            return DeviceSupport(
-                displayName = "RENPHO MorphoScan R-MSC01",
-                capabilities = setOf(
-                    DeviceCapability.LIVE_WEIGHT_STREAM,
-                    DeviceCapability.BODY_COMPOSITION
-                ),
-                implemented = setOf(
-                    DeviceCapability.LIVE_WEIGHT_STREAM,
-                    // Body composition is estimated via openScale's own
-                    // StandardImpedanceLib from a derived whole-body
-                    // impedance (see publishResult) - it will NOT match
-                    // Renpho's own numbers, see class doc.
-                    DeviceCapability.BODY_COMPOSITION
-                ),
-                linkMode = LinkMode.CONNECT_GATT
-            )
+            return SUPPORT
         }
         return null
     }

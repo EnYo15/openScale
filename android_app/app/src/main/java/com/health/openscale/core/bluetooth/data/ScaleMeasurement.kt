@@ -18,11 +18,20 @@
 package com.health.openscale.core.bluetooth.data
 
 import com.health.openscale.core.data.Bpm
-import com.health.openscale.core.data.MeasurementType
-import com.health.openscale.core.data.UnitValue
-import java.util.Date
+import com.health.openscale.core.data.Cm
+import com.health.openscale.core.data.InputFieldType
+import com.health.openscale.core.data.Kcal
 import com.health.openscale.core.data.Kg
+import com.health.openscale.core.data.MeasurementType
+import com.health.openscale.core.data.ValidRange
+import com.health.openscale.core.data.MeasurementValue
+import com.health.openscale.core.data.Ohm
 import com.health.openscale.core.data.Percent
+import com.health.openscale.core.data.UnitType
+import com.health.openscale.core.data.UnitValue
+import com.health.openscale.core.model.MeasurementWithValues
+import com.health.openscale.core.utils.ConverterUtils
+import java.util.Date
 
 /**
  * One weigh-in as reported by a scale, potentially combined from multiple BLE packets —
@@ -40,7 +49,8 @@ import com.health.openscale.core.data.Percent
  *
  * Absence is absence: a quantity the scale did not report is simply not in the map — there
  * is no 0f sentinel. [set] therefore drops values that never describe a real measurement
- * (non-finite or non-positive numbers, blank text), which keeps [mergeWith]'s
+ * (numbers outside the key's [MeasurementType.Key.validRange], by default non-positive ones,
+ * and blank text), which keeps [mergeWith]'s
  * first-value-wins semantics sound without every handler guarding its writes.
  */
 class ScaleMeasurement(
@@ -58,15 +68,31 @@ class ScaleMeasurement(
      */
     operator fun <T : Any> set(key: MeasurementType.Key<T>, value: T) {
         val usable = when (value) {
-            is UnitValue -> value.value.isFinite() && value.value > 0f
-            is Float -> value.isFinite() && value > 0f
-            is Bpm -> value.value > 0
-            is Int -> value > 0
+            is UnitValue -> value.value in key.validRange
+            is Float -> value in key.validRange
+            is Bpm -> value.value.toFloat() in key.validRange
+            is Int -> value.toFloat() in key.validRange
             is String -> value.isNotBlank()
             is Date -> true
             else -> false   // Unit (the USER column key) carries no value
         }
         if (usable) values[key] = value
+    }
+
+    /** Removes numbers outside [rangeFor] of their key and returns them. */
+    fun removeOutOfRange(rangeFor: (MeasurementType.Key<*>) -> ValidRange): Map<MeasurementType.Key<*>, Any> {
+        val removed = values.filter { (key, value) ->
+            val number = when (value) {
+                is UnitValue -> value.value
+                is Float -> value
+                is Bpm -> value.value.toFloat()
+                is Int -> value.toFloat()
+                else -> return@filter false
+            }
+            number !in rangeFor(key)
+        }
+        removed.keys.forEach { values.remove(it) }
+        return removed
     }
 
     /** Reads a value back, typed as the key declared it; null = not reported. */
@@ -97,7 +123,71 @@ class ScaleMeasurement(
      */
     fun snapshot(): ScaleMeasurement = ScaleMeasurement(userId, dateTime, LinkedHashMap(values))
 
+    /**
+     * The values as rows, each converted from the key's wire unit into the unit its
+     * [MeasurementType] is configured for; the inverse of [fromStored]. [typeFor] returns null
+     * for a key that has no type, which skips the value. `measurementId` is set on insert.
+     */
+    suspend fun toStored(typeFor: suspend (MeasurementType.Key<*>) -> MeasurementType?): List<MeasurementValue> =
+        values.mapNotNull { (key, raw) ->
+            val type = typeFor(key) ?: return@mapNotNull null
+            when (key.inputType) {
+                InputFieldType.FLOAT -> MeasurementValue(
+                    measurementId = 0, typeId = type.id,
+                    floatValue = ConverterUtils.convertFloatValueUnit(
+                        if (raw is UnitValue) raw.value else raw as Float, key.wireUnit, type.unit
+                    )
+                )
+                InputFieldType.INT -> MeasurementValue(
+                    measurementId = 0, typeId = type.id, intValue = if (raw is Bpm) raw.value else raw as Int
+                )
+                InputFieldType.TEXT -> MeasurementValue(measurementId = 0, typeId = type.id, textValue = raw as String)
+                InputFieldType.DATE, InputFieldType.TIME ->
+                    MeasurementValue(measurementId = 0, typeId = type.id, dateValue = (raw as Date).time)
+                InputFieldType.USER, InputFieldType.IMAGE, InputFieldType.SOURCE -> null
+            }
+        }
+
     override fun toString(): String =
         "ScaleMeasurement(userId=$userId, dateTime=$dateTime, " +
             "values=${values.entries.joinToString { "${it.key.identity}=${it.value}" }})"
+
+    companion object {
+        /**
+         * A stored measurement as a handler would have reported it: the inverse of the
+         * connector's save path, so values come back in the key's wire unit, not the unit
+         * the user configured.
+         */
+        fun fromStored(stored: MeasurementWithValues): ScaleMeasurement {
+            val m = ScaleMeasurement(stored.measurement.userId, Date(stored.measurement.timestamp))
+            for ((value, type) in stored.values) {
+                val key = type.key ?: continue
+                val raw: Any = when (key.inputType) {
+                    InputFieldType.FLOAT -> {
+                        val wire = ConverterUtils.convertFloatValueUnit(
+                            value.floatValue ?: continue, type.unit, key.wireUnit
+                        )
+                        when (key.wireUnit) {
+                            UnitType.KG -> Kg(wire)
+                            UnitType.PERCENT -> Percent(wire)
+                            UnitType.CM -> Cm(wire)
+                            UnitType.KCAL -> Kcal(wire)
+                            UnitType.OHM -> Ohm(wire)
+                            else -> wire
+                        }
+                    }
+                    InputFieldType.INT -> {
+                        val number = value.intValue ?: continue
+                        if (key.wireUnit == UnitType.BPM) Bpm(number) else number
+                    }
+                    InputFieldType.TEXT -> value.textValue ?: continue
+                    InputFieldType.DATE, InputFieldType.TIME -> Date(value.dateValue ?: continue)
+                    InputFieldType.USER, InputFieldType.IMAGE, InputFieldType.SOURCE -> continue
+                }
+                @Suppress("UNCHECKED_CAST")
+                m[key as MeasurementType.Key<Any>] = raw
+            }
+            return m
+        }
+    }
 }

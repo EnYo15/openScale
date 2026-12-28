@@ -27,6 +27,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.health.openscale.R
+import com.health.openscale.core.data.MeasurementSource
 import com.health.openscale.core.data.AggregationLevel
 import com.health.openscale.core.data.InputFieldType
 import com.health.openscale.core.data.Measurement
@@ -36,6 +37,7 @@ import com.health.openscale.core.data.SmoothingAlgorithm
 import com.health.openscale.core.data.TimeRangeFilter
 import com.health.openscale.core.data.User
 import com.health.openscale.core.data.UserGoals
+import com.health.openscale.core.facade.BluetoothFacade
 import com.health.openscale.core.facade.DataManagementFacade
 import com.health.openscale.core.facade.MeasurementFacade
 import com.health.openscale.core.facade.SettingsFacade
@@ -106,6 +108,7 @@ class SharedViewModel @Inject constructor(
     private val dataManagementFacade: DataManagementFacade,
     private val settingsFacade: SettingsFacade,
     private val sync: SyncUseCases,
+    private val bluetoothFacade: BluetoothFacade,
     @param:ApplicationContext private val appContext: Context,
 ) : ViewModel(), SettingsFacade by settingsFacade {
 
@@ -770,6 +773,26 @@ class SharedViewModel @Inject constructor(
 
     fun imageFile(fileName: String?): File? = MeasurementCrudUseCases.imageFile(appContext, fileName)
 
+    /** Short display text for [source], or null when there is nothing worth showing. */
+    fun sourceLabel(source: MeasurementSource): String? = when (source) {
+        is MeasurementSource.Ble -> bluetoothFacade.scaleModelName(source.scaleId)
+            ?: appContext.getString(R.string.measurement_source_scale)
+        MeasurementSource.Manual -> appContext.getString(R.string.measurement_source_manual)
+        MeasurementSource.Csv -> appContext.getString(R.string.measurement_source_csv)
+        MeasurementSource.Demo -> appContext.getString(R.string.measurement_source_demo)
+        is MeasurementSource.Provider -> {
+            val app = runCatching {
+                val pm = appContext.packageManager
+                pm.getApplicationLabel(pm.getApplicationInfo(source.packageName, 0)).toString()
+            }.getOrDefault(source.packageName)
+            source.service
+                ?.split('_')?.joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
+                ?.let { appContext.getString(R.string.measurement_source_provider_service, it, app) }
+                ?: app
+        }
+        MeasurementSource.Unknown, is MeasurementSource.Other -> null
+    }
+
     /** Downscales and re-encodes the picked image into app storage; returns the stored file name. */
     suspend fun saveImage(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -934,11 +957,20 @@ class SharedViewModel @Inject constructor(
         type: MeasurementType,
         value: Float,
         userEvaluationContext: UserEvaluationContext,
-        measuredAtMillis: Long,
-    ) = measurementFacade.evaluate(type, value, userEvaluationContext, measuredAtMillis)
+        measurement: MeasurementWithValues,
+        weightKg: Float? = measurementFacade.weightKgOf(measurement),
+    ) = measurementFacade.evaluate(type, value, userEvaluationContext, measurement, weightKg)
 
-    fun getPlausiblePercentRange(key: MeasurementType.Key<*>?) =
-        measurementFacade.plausiblePercentRangeFor(key)
+    fun weightKgOf(measurement: MeasurementWithValues) = measurementFacade.weightKgOf(measurement)
+
+    fun plausibleRangeFor(type: MeasurementType, measurement: MeasurementWithValues) =
+        measurementFacade.plausibleRangeFor(type, measurement)
+
+    fun isPlausible(type: MeasurementType, value: Float, source: MeasurementSource?, weightKg: Float?) =
+        measurementFacade.isPlausible(type, value, source, weightKg)
+
+    fun plausibleRangeFor(type: MeasurementType, source: MeasurementSource?, weightKg: Float?) =
+        measurementFacade.plausibleRangeFor(type, source, weightKg)
 
     suspend fun hasPhotos(userId: Int, filterByMeasurementIds: List<Int>? = null): Boolean =
         withContext(Dispatchers.IO) { dataManagementFacade.hasPhotos(userId, filterByMeasurementIds) }

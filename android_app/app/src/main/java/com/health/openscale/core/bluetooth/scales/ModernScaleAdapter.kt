@@ -32,18 +32,17 @@ import com.health.openscale.core.bluetooth.ScaleCommunicator
 import com.health.openscale.core.bluetooth.data.ScaleMeasurement
 import com.health.openscale.core.bluetooth.data.ScaleUser
 import com.health.openscale.core.data.MeasurementType
-import com.health.openscale.core.data.MeasurementValue
 import com.health.openscale.core.data.UnitType
 import com.health.openscale.core.data.User
 import com.health.openscale.core.facade.MeasurementFacade
 import com.health.openscale.core.facade.SettingsFacade
 import com.health.openscale.core.facade.UserFacade
-import com.health.openscale.core.model.MeasurementWithValues
 import com.health.openscale.core.utils.ConverterUtils
 import com.health.openscale.core.utils.LogManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -64,8 +63,6 @@ import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 import kotlin.time.Duration.Companion.milliseconds
-import com.health.openscale.core.data.Kg
-import com.health.openscale.core.data.Percent
 
 // -------------------------------------------------------------------------------------------------
 // Shared tuning for BLE pacing & retry (used by GATT adapter).
@@ -284,13 +281,6 @@ abstract class ModernScaleAdapter(
     @Volatile protected var lastSnapshot: Map<Int, ScaleMeasurement> = emptyMap()
 
     init {
-        val driverSettings = FacadeDriverSettings(
-            facade = settingsFacade,
-            scope = scope,
-            handlerNamespace = handler.javaClass.simpleName
-        )
-        handler.attachSettings(driverSettings)
-
         // Keep a *live* non-blocking snapshot of the current user.
         scope.launch {
             userFacade.observeSelectedUser().collect { u ->
@@ -309,7 +299,7 @@ abstract class ModernScaleAdapter(
                             val out = HashMap<Int, ScaleMeasurement>(users.size)
                             users.forEachIndexed { idx, u ->
                                 val newest = lists[idx].maxByOrNull { it.measurement.timestamp }
-                                mapMeasurement(newest)?.let { out[u.id] = it }
+                                newest?.let { out[u.id] = ScaleMeasurement.fromStored(it) }
                             }
                             out
                         }
@@ -325,11 +315,15 @@ abstract class ModernScaleAdapter(
      * Template method: base validates input & selected user, then calls [doConnect].
      * Many handlers expect a selected user from app state;
      */
+    private var connectJob: Job? = null
+
     final override fun connect(address: String) {
         targetAddress = address
+        handler.target(address)
         _isConnecting.value = true
 
-        scope.launch {
+        connectJob?.cancel()
+        connectJob = scope.launch {
             val user: ScaleUser? =
                 selectedUserSnapshot
                     ?: withTimeoutOrNull(750.milliseconds) {
@@ -366,6 +360,7 @@ abstract class ModernScaleAdapter(
      * Template method: calls [doDisconnect] and resets shared state.
      */
     final override fun disconnect() {
+        connectJob?.cancel()
         doDisconnect()
         cleanup()
     }
@@ -521,26 +516,6 @@ abstract class ModernScaleAdapter(
                 LogManager.w(TAG, "Mapping user ${u.id} failed, continuing with defaults for goal/initial weight and unit", t)
             }
         }
-
-    protected fun mapMeasurement(mwv: MeasurementWithValues?): ScaleMeasurement? {
-        if (mwv == null) return null
-        val m = ScaleMeasurement()
-        runCatching { m.userId = mwv.measurement.userId }
-        runCatching { m.dateTime = Date(mwv.measurement.timestamp) }
-
-        fun valueOf(key: com.health.openscale.core.data.MeasurementType.Key<*>): MeasurementValue? =
-            mwv.values.firstOrNull { it.type.key == key }?.value
-
-        valueOf(MeasurementType.WEIGHT)?.let { m[MeasurementType.WEIGHT] = Kg(it.floatValue ?: 0f) }
-        valueOf(MeasurementType.BODY_FAT)?.let { m[MeasurementType.BODY_FAT] = Percent(it.floatValue ?: 0f) }
-        valueOf(MeasurementType.WATER)?.let { m[MeasurementType.WATER] = Percent(it.floatValue ?: 0f) }
-        valueOf(MeasurementType.MUSCLE)?.let { m[MeasurementType.MUSCLE] = Percent(it.floatValue ?: 0f) }
-        valueOf(MeasurementType.VISCERAL_FAT)?.let { m[MeasurementType.VISCERAL_FAT] = it.floatValue ?: 0f }
-        valueOf(MeasurementType.LBM)?.let { m[MeasurementType.LBM] = Kg(it.floatValue ?: 0f) }
-        valueOf(MeasurementType.BONE)?.let { m[MeasurementType.BONE] = Kg(it.floatValue ?: 0f) }
-
-        return m
-    }
 
     /** Pretty print a few leading bytes of a payload for logs. */
     fun ByteArray.toHexPreview(limit: Int): String {

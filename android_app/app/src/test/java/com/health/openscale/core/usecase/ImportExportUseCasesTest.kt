@@ -18,6 +18,7 @@
 package com.health.openscale.core.usecase
 
 import android.app.Application
+import com.health.openscale.core.bluetooth.ScaleRegistry
 import android.content.Context
 import android.net.Uri
 import android.util.Log
@@ -27,6 +28,7 @@ import com.health.openscale.core.data.ActivityLevel
 import com.health.openscale.core.data.GenderType
 import com.health.openscale.core.data.InputFieldType
 import com.health.openscale.core.data.Measurement
+import com.health.openscale.core.data.MeasurementSource
 import com.health.openscale.core.data.MeasurementType
 import com.health.openscale.core.data.MeasurementValue
 import com.health.openscale.core.data.UnitType
@@ -77,7 +79,7 @@ class ImportExportUseCasesTest {
         repo = RoomTestSupport.repositoryFor(db)
         repo.insertAllMeasurementTypes(MeasurementType.seedRows())
         val sync = SyncUseCases(context as Application, MeasurementTypeCrudUseCases(repo, ApplicationProvider.getApplicationContext()))
-        useCases = ImportExportUseCases(context, repo, sync)
+        useCases = ImportExportUseCases(context, repo, sync, MeasurementEvaluationUseCases(ScaleRegistry()))
 
         userId = db.userDao().insert(
             User(
@@ -122,6 +124,29 @@ class ImportExportUseCasesTest {
     }
 
     @Test
+    fun csvRoundTrip_keepsTheSource_andAFileWithoutOneImportsAsCsv() = runBlocking {
+        val measurement = repo.getMeasurementsWithValuesForUser(userId).first().first().measurement
+        db.measurementDao().update(measurement.copy(source = MeasurementSource.Ble("beurer.bf710")))
+        val file = File(context.cacheDir, "source-${System.nanoTime()}.csv")
+        val cr = context.contentResolver
+
+        useCases.exportUserToCsv(userId, Uri.fromFile(file), cr).getOrThrow()
+        assertThat(file.readLines().first().split(",")).contains("SOURCE")
+
+        repo.deleteAllMeasurementsForUser(userId)
+        useCases.importUserFromCsv(userId, Uri.fromFile(file), cr).getOrThrow()
+        assertThat(repo.getMeasurementsWithValuesForUser(userId).first().map { it.measurement.source })
+            .containsExactly(MeasurementSource.Ble("beurer.bf710"), MeasurementSource.Unknown)
+
+        val withoutSource = File(context.cacheDir, "nosource-${System.nanoTime()}.csv")
+        withoutSource.writeText("DATE,TIME,WEIGHT\n2026-01-02,08:00,72.5\n")
+        repo.deleteAllMeasurementsForUser(userId)
+        useCases.importUserFromCsv(userId, Uri.fromFile(withoutSource), cr).getOrThrow()
+        assertThat(repo.getMeasurementsWithValuesForUser(userId).first().single().measurement.source)
+            .isEqualTo(MeasurementSource.Csv)
+    }
+
+    @Test
     fun csvImport_duplicateTimestamps_areIgnored() = runBlocking {
         val file = File(context.cacheDir, "dup-${System.nanoTime()}.csv")
         val cr = context.contentResolver
@@ -149,6 +174,21 @@ class ImportExportUseCasesTest {
 
     private fun warnings(): String =
         ShadowLog.getLogs().filter { it.type == Log.WARN }.joinToString("\n") { it.msg }
+
+    /** An export must import again unchanged, so implausible values are only logged. */
+    @Test
+    fun import_implausibleValue_isKeptAndWarned() = runBlocking {
+        ShadowLog.clear()
+        val report = useCases.importUserFromCsv(
+            userId, csvUri("DATE,TIME,WEIGHT,BODY_FAT\n2025-04-08,08:30,72.5,90\n"), context.contentResolver
+        ).getOrThrow()
+        assertThat(report.importedMeasurementsCount).isEqualTo(1)
+
+        val fat = repo.getMeasurementsWithValuesForUser(userId).first()
+            .flatMap { it.values }.single { it.type.key == MeasurementType.BODY_FAT && it.value.floatValue == 90f }
+        assertThat(fat.value.floatValue).isEqualTo(90f)
+        assertThat(warnings()).contains("builtin.body_fat = 90.0")
+    }
 
     @Test
     fun import_separateDateAndTimeColumns_isParsed() = runBlocking {

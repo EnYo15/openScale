@@ -87,6 +87,8 @@ class ScaleFactoryTest {
 
     private fun uuid16(short: Int) = ScaleCatalog.uuid16(short)
 
+    private fun hex(value: String) = ScaleCatalog.hex(value)
+
     private fun assertClaimedBy(device: ScannedDeviceInfo, expected: Class<out ScaleDeviceHandler>) {
         val winner = winner(device)
         assertThat(winner).isNotNull()
@@ -114,19 +116,12 @@ class ScaleFactoryTest {
         }
     }
 
-    /**
-     * The Yunmai driver is registered twice with different constructor arguments, so the class
-     * name alone does not prove the right variant answered — check the reported product instead.
-     */
+    /** One Yunmai handler serves two models, so the class name alone does not prove the variant. */
     @Test
-    fun `the two Yunmai registry entries stay distinguishable`() {
-        val classic = winner(device("YUNMAI-ISSE-1234"))
-        val mini = winner(device("YUNMAI-SIGNAL-1234"))
-
-        assertThat(classic).isInstanceOf(YunmaiHandler::class.java)
-        assertThat(mini).isInstanceOf(YunmaiHandler::class.java)
-        assertThat(classic!!.supportFor(device("YUNMAI-ISSE-1234"))!!.displayName)
-            .isNotEqualTo(mini!!.supportFor(device("YUNMAI-SIGNAL-1234"))!!.displayName)
+    fun `the two Yunmai models stay distinguishable`() {
+        assertThat(winner(device("YUNMAI-ISSE-1234"))).isInstanceOf(YunmaiHandler::class.java)
+        assertThat(ScaleCatalog.model(device("YUNMAI-ISSE-1234"))?.id).isEqualTo("yunmai.se")
+        assertThat(ScaleCatalog.model(device("YUNMAI-SIGNAL-1234"))?.id).isEqualTo("yunmai.mini")
     }
 
     /**
@@ -210,6 +205,18 @@ class ScaleFactoryTest {
         // …and without the name it must not touch MGB's own devices.
         assertClaimedBy(device("icomon", SERVICE_FFB0), MGBHandler::class.java)
         assertClaimedBy(device("yg", SERVICE_FFB0), MGBHandler::class.java)
+    }
+
+    /**
+     * The SSW532 driver's name match ("ssw*") also fits the SSW526, which speaks the FitDays `AC 27`
+     * protocol of TaylorBIAHandler instead (issue #1257). TaylorBIAHandler must therefore claim it
+     * first.
+     */
+    @Test
+    fun `Dr Trust SSW526 goes to TaylorBIAHandler, not the SSW532 driver`() {
+        assertThat(DrTrustSSW532Handler().supportFor(device("SSW526", SERVICE_FFB0))).isNotNull()
+        assertClaimedBy(device("SSW526", SERVICE_FFB0), TaylorBIAHandler::class.java)
+        assertClaimedBy(device("SSW532", SERVICE_FFB0), DrTrustSSW532Handler::class.java)
     }
 
     /**
@@ -300,17 +307,13 @@ class ScaleFactoryTest {
     }
 
     /**
-     * ScaleupHandler claims *any* manufacturer record whose company-id low byte is 0xD0 or 0xE0 —
-     * and Etekcity's company id 0x06D0 ends in 0xD0, so both handlers answer for a Fit 8S. Only the
-     * list position keeps the device on the driver that can decode it.
+     * Etekcity's company id 0x06D0 ends in Scaleup's 0xD0 flag. ScaleupHandler only claims the record
+     * if it also carries the advertiser's MAC, so the Fit 8S has a single claimant.
      */
     @Test
-    fun `Etekcity Fit 8S is matched ahead of the low-byte Scaleup match`() {
+    fun `Etekcity Fit 8S is not claimed by the Scaleup handler`() {
         val claimants = claimants(fit8sAdvertisement()).map { it.javaClass.simpleName }
-        assertThat(claimants).containsExactly("EtekcityFit8SHandler", "ScaleupHandler").inOrder()
-
-        val order = ScaleFactory.createHandlers().map { it.javaClass.simpleName }
-        assertThat(order.indexOf("EtekcityFit8SHandler")).isLessThan(order.indexOf("ScaleupHandler"))
+        assertThat(claimants).containsExactly("EtekcityFit8SHandler")
     }
 
     /**
@@ -320,15 +323,15 @@ class ScaleFactoryTest {
     @Test
     fun `Scaleup broadcasts are not swallowed by the Etekcity Fit 8S handler`() {
         // key = (weight MSB shl 8) or flag → 75.50 kg (0x1D7E) while measuring (0xD0)
-        val scaleup = advertisement(manufacturerData = listOf(0x1DD0 to ByteArray(9)))
+        val scaleup = advertisement(manufacturerData = listOf(0x1DD0 to hex("7E 0000 C0FFEE123456")))
 
         assertClaimedBy(scaleup, ScaleupHandler::class.java)
         assertThat(EtekcityFit8SHandler().supportFor(scaleup)).isNull()
     }
 
-    /** PICOOC-L's embedded MAC starts with 0xD0, which also triggers ScaleupHandler's broad match. */
+    /** PICOOC-L's company id ends in 0xD0 too, but carries no Scaleup MAC, so Scaleup stays out. */
     @Test
-    fun `PICOOC Mini Lite is matched ahead of the generic Scaleup handler`() {
+    fun `PICOOC Mini Lite is not claimed by the Scaleup handler`() {
         val picooc = advertisement(
             name = "PICOOC-L",
             manufacturerData = listOf(
@@ -341,11 +344,7 @@ class ScaleFactoryTest {
 
         assertClaimedBy(picooc, PicoocBroadcastHandler::class.java)
         assertThat(claimants(picooc).map { it.javaClass.simpleName })
-            .containsExactly("PicoocBroadcastHandler", "ScaleupHandler").inOrder()
-
-        val order = ScaleFactory.createHandlers().map { it.javaClass.simpleName }
-        assertThat(order.indexOf("PicoocBroadcastHandler"))
-            .isLessThan(order.indexOf("ScaleupHandler"))
+            .containsExactly("PicoocBroadcastHandler")
     }
 
     /**
@@ -424,12 +423,50 @@ class ScaleFactoryTest {
         }
     }
 
+    /** Non-scales seen in a user's scan list as "Scale Up" (#1600). */
+    @Test
+    fun `no handler claims unrelated manufacturer-data advertisements`() {
+        val foreign = listOf(
+            // Levoit air purifier, VeSync/Etekcity company id
+            advertisement(name = "Core400S", manufacturerData = listOf(0x06D0 to hex("0102 0304 0506 0708 090A"))),
+            // Tuya BLE device
+            advertisement(name = "TY", manufacturerData = listOf(0x07D0 to hex("0003 4142 4344 4546 4748 494A"))),
+            // Apple iBeacon
+            advertisement(manufacturerData = listOf(0x004C to hex("0215 1122 3344 5566 7788 99AA BBCC DDEE FF00 0001 0002 C5"))),
+        )
+
+        for (device in foreign) {
+            assertWithMessage("'%s'", device.name)
+                .that(claimants(device).map { it.javaClass.simpleName }).isEmpty()
+        }
+    }
+
+    /**
+     * A nameless advertisement with only a manufacturer record must not be claimed on its company-id
+     * low byte alone. Handlers that match an exact company id are out of scope: the high bytes used
+     * here are not claimed by any of them.
+     */
+    @Test
+    fun `no handler claims a nameless advertisement by its company-id low byte`() {
+        val random = java.util.Random(1600)
+        for (high in listOf(0x00, 0x06, 0x07, 0x5A, 0xA5)) {
+            for (low in 0x00..0xFF) {
+                val companyId = (high shl 8) or low
+                for (size in listOf(9, 14, 20)) {
+                    val payload = ByteArray(size).also { random.nextBytes(it) }
+                    val claimants = claimants(advertisement(manufacturerData = listOf(companyId to payload)))
+                    assertWithMessage("company id 0x%s, %s bytes", "%04X".format(companyId), size)
+                        .that(claimants.map { it.javaClass.simpleName }).isEmpty()
+                }
+            }
+        }
+    }
+
     // --- Registry hygiene -------------------------------------------------------------------
 
     /**
      * Guards against a handler being pasted into the list twice — harmless at runtime, but it
-     * hides the real winner and makes the order impossible to reason about. YunmaiHandler is the
-     * one intentional double entry (classic + mini).
+     * hides the real winner and makes the order impossible to reason about.
      */
     @Test
     fun `registry contains no accidental duplicate handlers`() {
@@ -438,6 +475,149 @@ class ScaleFactoryTest {
             .eachCount()
             .filterValues { it > 1 }
 
-        assertThat(duplicates).containsExactly("YunmaiHandler", 2)
+        assertThat(duplicates).isEmpty()
+    }
+
+    /**
+     * Model ids are stored with the saved scale and with measurements. Renaming or dropping one
+     * breaks those references on existing installs, so this list may only ever grow.
+     */
+    @Test
+    fun `model ids are unique, well-formed and never change`() {
+        val ids = ScaleFactory.createHandlers().flatMap { handler -> handler.models.map { it.id } }
+
+        assertThat(ids).containsNoDuplicates()
+        ids.forEach { assertWithMessage("id '%s'", it).that(it).matches("[a-z0-9_]+\\.[a-z0-9_.-]+") }
+        assertThat(ids).containsExactly(
+            "1byone.classic",
+            "1byone.new",
+            "aaa.broadcast_scale",
+            "active_era.bf-06",
+            "afu.bh-tz-b1",
+            "ailink.body_fat_scale_broadcast",
+            "alpha.smart_scale_pro_3",
+            "and.uc-352ble",
+            "beurer.bf1000",
+            "beurer.bf105",
+            "beurer.bf450",
+            "beurer.bf500",
+            "beurer.bf600",
+            "beurer.bf700",
+            "beurer.bf710",
+            "beurer.bf915",
+            "beurer.bf950",
+            "bodyconnect.1body_connect",
+            "bodyconnect.1x-line",
+            "bodypod.body_pod_2",
+            "chipsea.ble",
+            "cult.smart_scale_pro",
+            "digoo.dg-so38h",
+            "dr_trust.ssw526",
+            "dr_trust.ssw532",
+            "ebelter.body_fat-b2",
+            "eebbl.p1",
+            "etekcity.esf-551",
+            "etekcity.fit_8s",
+            "eufy.a1_t9120",
+            "eufy.c1_t9146",
+            "eufy.c20_t9130",
+            "eufy.p1_t9147",
+            "eufy.smart_scale_p2",
+            "eufy.t9140",
+            "excelvan.cf36xble",
+            "exingtech.y1",
+            "fitdays.fg2202wb",
+            "fittrack.dara_2.0",
+            "healthkeep.smart_scale",
+            "hesley.yunchen",
+            "hoffen.bbs-8107",
+            "hoffen.ho-36",
+            "honor.scale_2",
+            "honor.smart_scale_ch100s",
+            "huawei.ah100",
+            "huawei.ch100",
+            "huawei.scale_2_pro",
+            "huawei.scale_3",
+            "huawei.scale_3_pro",
+            "huawei.wsp_scale",
+            "hume.dara_2.0",
+            "ifit.scale",
+            "ihealth.hs2s",
+            "ihealth.hs2s_pro",
+            "ihealth.hs3",
+            "inlife.fatscale",
+            "keep.s3",
+            "lescale.f4p",
+            "medisana.bs430",
+            "medisana.bs444",
+            "medisana.bs44x",
+            "meditive.uip50",
+            "okok.c0",
+            "okok.v11",
+            "okok.v20",
+            "okok.vf0",
+            "omron.bcm-500",
+            "omron.hbf-222t",
+            "omron.hbf-227t",
+            "omron.hbf-228t",
+            "omron.hbf-230t",
+            "omron.hbf-702t",
+            "omron.krd-703t",
+            "omron.viva",
+            "openscale.custom",
+            "picooc.mini_lite",
+            "picooc.scale",
+            "proficare.pc-pw_3008_bt",
+            "qardio.qardiobase",
+            "qn.broadcast",
+            "qn.renpho_scale",
+            "qn.scale",
+            "realme.smart_scale",
+            "redmond.rs-73s",
+            "redmond.rs-744s",
+            "redmond.rs-745s",
+            "redmond.rs-762s",
+            "redmond.rs-773s",
+            "redmond.rs-78s",
+            "relaxmedic.scale",
+            "renpho.es-26bb-b",
+            "renpho.es-cs20m",
+            "renpho.es-wbe28",
+            "renpho.es-wbe28_qn",
+            "renpho.r-a012",
+            "renpho.r-a020",
+            "renpho.r-msc01",
+            "robi.s9",
+            "runstar.r5",
+            "runstar.r6",
+            "ryfit.smart_scale",
+            "sacoma.ultra",
+            "salente.slimfit",
+            "samsung.gp-belad001bp0",
+            "sanitas.sbf70",
+            "sanitas.sbf72",
+            "sanitas.sbf73",
+            "scaleup.scale",
+            "senssun.fat",
+            "sinocare.weight_scale",
+            "soehnle.shape",
+            "swan.deci_kg",
+            "swan.mgb",
+            "taylor.5331891",
+            "trisa.body_analyze_4.0",
+            "urikar.aero_i",
+            "vitafit.vt701",
+            "weightgurus.smart_scale_0376",
+            "wyze.scale_x",
+            "wyze.whscl1",
+            "xiaomi.body_composition_scale_s800",
+            "xiaomi.mi_scale_v1",
+            "xiaomi.mi_scale_v2",
+            "xiaomi.s400",
+            "xiaomi.smart_scale_s200",
+            "yunmai.mini",
+            "yunmai.se",
+            "yunmai.x",
+        )
     }
 }
